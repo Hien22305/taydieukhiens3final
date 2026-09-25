@@ -1,0 +1,2398 @@
+#include <Arduino.h>
+#include <SPI.h>
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+
+// ============================================================
+// TFT ST7789 2.8" 240x320
+// ESP32-S3
+// ============================================================
+
+constexpr uint8_t TFT_CS   = 10;
+constexpr uint8_t TFT_DC   = 8;
+constexpr uint8_t TFT_RST  = 7;
+
+constexpr uint8_t TFT_MOSI = 11;
+constexpr uint8_t TFT_SCLK = 12;
+constexpr int8_t  TFT_MISO = -1;
+
+
+// ============================================================
+// GIMBAL
+//
+// GPIO6 đang dành cho TOUCH_CS,
+// nên trục Y dùng GPIO4.
+// ============================================================
+
+constexpr uint8_t GIMBAL_X_PIN = 5;
+constexpr uint8_t GIMBAL_Y_PIN = 4;
+
+
+// ============================================================
+// TFT OBJECT
+// ============================================================
+
+Adafruit_ST7789 tft(
+    &SPI,
+    TFT_CS,
+    TFT_DC,
+    TFT_RST
+);
+
+
+// ============================================================
+// SCREEN
+// ============================================================
+
+constexpr int16_t SCREEN_W = 320;
+constexpr int16_t SCREEN_H = 240;
+
+constexpr int16_t HEADER_H = 28;
+
+constexpr int16_t GAME_TOP = HEADER_H;
+
+
+// ============================================================
+// CUSTOM COLORS
+// ============================================================
+
+uint16_t COLOR_DARK_GREY;
+uint16_t COLOR_PLAYER;
+uint16_t COLOR_ENEMY;
+uint16_t COLOR_BULLET;
+
+
+// ============================================================
+// GIMBAL ADC FILTER
+// ============================================================
+
+constexpr uint8_t ADC_AVERAGE_SAMPLES = 16;
+
+constexpr uint16_t ADC_SAMPLE_DELAY_US = 50;
+
+
+// ============================================================
+// CALIBRATION TRỤC X
+// ============================================================
+
+constexpr int X_MIN_SAT = 550;
+
+constexpr int X_CENTER_LOW  = 1955;
+constexpr int X_CENTER_HIGH = 2025;
+
+constexpr int X_MAX_SAT = 3550;
+
+
+// ============================================================
+// CALIBRATION TRỤC Y
+// ============================================================
+
+constexpr int Y_MIN_SAT = 500;
+
+constexpr int Y_CENTER_LOW  = 1980;
+constexpr int Y_CENTER_HIGH = 2070;
+
+constexpr int Y_MAX_SAT = 3550;
+
+
+// ============================================================
+// POINT HOLD
+// ============================================================
+
+constexpr int X_POINT_HOLD = 6;
+constexpr int Y_POINT_HOLD = 6;
+
+
+// ============================================================
+// ĐẢO CHIỀU
+//
+// X dương -> phải
+// X âm    -> trái
+//
+// Y dương -> tiến lên
+// Y âm    -> lùi xuống
+// ============================================================
+
+constexpr bool INVERT_X = false;
+constexpr bool INVERT_Y = false;
+
+
+// ============================================================
+// AXIS CONFIG
+// ============================================================
+
+struct AxisConfig
+{
+    int minSat;
+
+    int centerLow;
+    int centerHigh;
+
+    int maxSat;
+
+    int pointHold;
+
+    bool invert;
+};
+
+
+// ============================================================
+// AXIS FILTER
+// ============================================================
+
+class AxisFilter
+{
+public:
+
+    AxisFilter(const AxisConfig& config)
+        : cfg(config)
+    {
+    }
+
+
+    int update(int averagedRaw)
+    {
+        // MIN saturation
+        if (averagedRaw <= cfg.minSat)
+        {
+            lastOutput = applyInvert(-1000);
+            initialized = true;
+
+            return lastOutput;
+        }
+
+
+        // MAX saturation
+        if (averagedRaw >= cfg.maxSat)
+        {
+            lastOutput = applyInvert(1000);
+            initialized = true;
+
+            return lastOutput;
+        }
+
+
+        // DEADZONE TÂM
+        if (
+            averagedRaw >= cfg.centerLow &&
+            averagedRaw <= cfg.centerHigh
+        )
+        {
+            lastOutput = 0;
+            initialized = true;
+
+            return 0;
+        }
+
+
+        int targetOutput;
+
+
+        // Nửa âm
+        if (averagedRaw < cfg.centerLow)
+        {
+            targetOutput = map(
+                averagedRaw,
+                cfg.minSat,
+                cfg.centerLow,
+                -1000,
+                0
+            );
+        }
+
+        // Nửa dương
+        else
+        {
+            targetOutput = map(
+                averagedRaw,
+                cfg.centerHigh,
+                cfg.maxSat,
+                0,
+                1000
+            );
+        }
+
+
+        targetOutput = constrain(
+            targetOutput,
+            -1000,
+            1000
+        );
+
+
+        targetOutput = applyInvert(
+            targetOutput
+        );
+
+
+        // Lần đầu nhận luôn
+        if (!initialized)
+        {
+            lastOutput = targetOutput;
+            initialized = true;
+
+            return lastOutput;
+        }
+
+
+        // POINT HOLD
+        const int difference = abs(
+            targetOutput - lastOutput
+        );
+
+
+        if (difference <= cfg.pointHold)
+        {
+            return lastOutput;
+        }
+
+
+        lastOutput = targetOutput;
+
+        return lastOutput;
+    }
+
+
+private:
+
+    AxisConfig cfg;
+
+    int lastOutput = 0;
+
+    bool initialized = false;
+
+
+    int applyInvert(int value) const
+    {
+        return cfg.invert
+            ? -value
+            : value;
+    }
+};
+
+
+// ============================================================
+// GIMBAL CONFIG
+// ============================================================
+
+const AxisConfig xConfig =
+{
+    X_MIN_SAT,
+
+    X_CENTER_LOW,
+    X_CENTER_HIGH,
+
+    X_MAX_SAT,
+
+    X_POINT_HOLD,
+
+    INVERT_X
+};
+
+
+const AxisConfig yConfig =
+{
+    Y_MIN_SAT,
+
+    Y_CENTER_LOW,
+    Y_CENTER_HIGH,
+
+    Y_MAX_SAT,
+
+    Y_POINT_HOLD,
+
+    INVERT_Y
+};
+
+
+AxisFilter filterX(xConfig);
+AxisFilter filterY(yConfig);
+
+
+// ============================================================
+// GIMBAL VARIABLES
+// ============================================================
+
+int rawX = 0;
+int rawY = 0;
+
+int averageX = 0;
+int averageY = 0;
+
+int outputX = 0;
+int outputY = 0;
+
+
+// ============================================================
+// LEVEL CONFIG
+// ============================================================
+
+constexpr uint8_t TOTAL_LEVELS = 3;
+
+
+// Số máy bay cần bắn hạ để qua từng màn
+constexpr uint8_t LEVEL_KILL_TARGET[TOTAL_LEVELS] =
+{
+    10,     // Level 1
+    20,     // Level 2
+    30      // Level 3
+};
+
+
+// Tốc độ nhỏ nhất của địch
+constexpr uint16_t LEVEL_ENEMY_SPEED_MIN[TOTAL_LEVELS] =
+{
+    25,     // Level 1
+    35,     // Level 2
+    45      // Level 3 = tốc độ cũ
+};
+
+
+// Tốc độ lớn nhất của địch
+constexpr uint16_t LEVEL_ENEMY_SPEED_MAX[TOTAL_LEVELS] =
+{
+    55,     // Level 1
+    75,     // Level 2
+    95      // Level 3 = tốc độ cũ
+};
+
+
+// Thời gian sinh địch.
+//
+// Level cao hơn sinh nhanh hơn một chút.
+constexpr uint32_t LEVEL_SPAWN_INTERVAL_MS[TOTAL_LEVELS] =
+{
+    1000,   // Level 1
+    850,    // Level 2
+    700     // Level 3 = tốc độ sinh cũ
+};
+
+
+// ============================================================
+// GAME STATE
+// ============================================================
+
+enum class GameState : uint8_t
+{
+    PLAYING,
+    LEVEL_CLEAR,
+    WIN,
+    LOSS
+};
+
+
+GameState gameState = GameState::PLAYING;
+
+
+// Level lưu dạng index:
+//
+// 0 = Level 1
+// 1 = Level 2
+// 2 = Level 3
+uint8_t currentLevel = 0;
+
+
+// Số địch đã hạ trong màn hiện tại
+uint8_t levelKills = 0;
+
+
+// Tổng điểm toàn bộ game
+uint16_t score = 0;
+
+
+// ============================================================
+// PLAYER
+// ============================================================
+
+struct Player
+{
+    float x;
+    float y;
+
+    int16_t oldX;
+    int16_t oldY;
+
+    bool wasDrawn;
+
+    uint8_t hp;
+};
+
+
+Player player;
+
+
+// ============================================================
+// TỐC ĐỘ PLAYER
+//
+// Bản trước: 185 pixel/giây
+//
+// Bản mới: 240 pixel/giây
+// ============================================================
+
+constexpr float PLAYER_MAX_SPEED = 240.0f;
+
+
+constexpr int16_t PLAYER_HALF_W = 11;
+constexpr int16_t PLAYER_HALF_H = 13;
+
+
+// ============================================================
+// BULLETS
+// ============================================================
+
+constexpr uint8_t MAX_BULLETS = 10;
+
+constexpr float BULLET_SPEED = 260.0f;
+
+constexpr uint32_t FIRE_INTERVAL_MS = 220;
+
+
+struct Bullet
+{
+    bool active;
+    bool wasDrawn;
+
+    float x;
+    float y;
+
+    int16_t oldX;
+    int16_t oldY;
+};
+
+
+Bullet bullets[MAX_BULLETS];
+
+uint32_t lastFireTime = 0;
+
+
+// ============================================================
+// ENEMIES
+// ============================================================
+
+constexpr uint8_t MAX_ENEMIES = 6;
+
+
+struct Enemy
+{
+    bool active;
+    bool wasDrawn;
+
+    float x;
+    float y;
+
+    float speed;
+
+    int16_t oldX;
+    int16_t oldY;
+};
+
+
+Enemy enemies[MAX_ENEMIES];
+
+uint32_t lastEnemySpawnTime = 0;
+
+
+// ============================================================
+// TIMING
+// ============================================================
+
+uint32_t lastUpdateUs = 0;
+
+uint32_t lastRenderMs = 0;
+
+
+// Khoảng 50 FPS
+constexpr uint32_t RENDER_INTERVAL_MS = 20;
+
+
+// ============================================================
+// LEVEL HELPER
+// ============================================================
+
+uint8_t getCurrentKillTarget()
+{
+    return LEVEL_KILL_TARGET[currentLevel];
+}
+
+
+uint16_t getCurrentEnemySpeedMin()
+{
+    return LEVEL_ENEMY_SPEED_MIN[currentLevel];
+}
+
+
+uint16_t getCurrentEnemySpeedMax()
+{
+    return LEVEL_ENEMY_SPEED_MAX[currentLevel];
+}
+
+
+uint32_t getCurrentSpawnInterval()
+{
+    return LEVEL_SPAWN_INTERVAL_MS[currentLevel];
+}
+
+
+// ============================================================
+// ĐỌC GIMBAL TRUNG BÌNH
+// ============================================================
+
+void readAveragedGimbal(
+    int& latestRawX,
+    int& latestRawY,
+    int& avgX,
+    int& avgY
+)
+{
+    uint32_t sumX = 0;
+    uint32_t sumY = 0;
+
+
+    for (
+        uint8_t i = 0;
+        i < ADC_AVERAGE_SAMPLES;
+        i++
+    )
+    {
+        latestRawX = analogRead(
+            GIMBAL_X_PIN
+        );
+
+        latestRawY = analogRead(
+            GIMBAL_Y_PIN
+        );
+
+
+        sumX += latestRawX;
+        sumY += latestRawY;
+
+
+        delayMicroseconds(
+            ADC_SAMPLE_DELAY_US
+        );
+    }
+
+
+    avgX =
+        sumX / ADC_AVERAGE_SAMPLES;
+
+    avgY =
+        sumY / ADC_AVERAGE_SAMPLES;
+}
+
+
+// ============================================================
+// UPDATE GIMBAL
+// ============================================================
+
+void updateGimbal()
+{
+    readAveragedGimbal(
+        rawX,
+        rawY,
+        averageX,
+        averageY
+    );
+
+
+    outputX = filterX.update(
+        averageX
+    );
+
+    outputY = filterY.update(
+        averageY
+    );
+}
+
+
+// ============================================================
+// HEADER
+//
+// Hiện:
+//
+// L1   K:03/10   S:003   HP ● ● ●
+// ============================================================
+
+void drawHeader()
+{
+    tft.fillRect(
+        0,
+        0,
+        SCREEN_W,
+        HEADER_H,
+        ST77XX_BLACK
+    );
+
+
+    tft.drawFastHLine(
+        0,
+        HEADER_H - 1,
+        SCREEN_W,
+        ST77XX_WHITE
+    );
+
+
+    tft.setTextWrap(false);
+
+    tft.setTextSize(2);
+
+
+    // --------------------------------------------------------
+    // LEVEL
+    // --------------------------------------------------------
+
+    tft.setTextColor(
+        ST77XX_CYAN,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(4, 6);
+
+    tft.print("L");
+    tft.print(currentLevel + 1);
+
+
+    // --------------------------------------------------------
+    // KILLS
+    // --------------------------------------------------------
+
+    tft.setTextColor(
+        ST77XX_YELLOW,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(40, 6);
+
+    tft.print("K:");
+
+    if (levelKills < 10)
+    {
+        tft.print("0");
+    }
+
+    tft.print(levelKills);
+
+    tft.print("/");
+
+    if (getCurrentKillTarget() < 10)
+    {
+        tft.print("0");
+    }
+
+    tft.print(
+        getCurrentKillTarget()
+    );
+
+
+    // --------------------------------------------------------
+    // SCORE
+    // --------------------------------------------------------
+
+    tft.setTextColor(
+        ST77XX_WHITE,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(145, 6);
+
+    tft.print("S:");
+
+    if (score < 100)
+    {
+        tft.print("0");
+    }
+
+    if (score < 10)
+    {
+        tft.print("0");
+    }
+
+    tft.print(score);
+
+
+    // --------------------------------------------------------
+    // HP
+    // --------------------------------------------------------
+
+    tft.setTextColor(
+        ST77XX_GREEN,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(215, 6);
+
+    tft.print("HP");
+
+
+    for (uint8_t i = 0; i < 3; i++)
+    {
+        int16_t x =
+            264 + i * 20;
+
+
+        if (i < player.hp)
+        {
+            tft.fillCircle(
+                x,
+                13,
+                6,
+                ST77XX_RED
+            );
+        }
+        else
+        {
+            tft.drawCircle(
+                x,
+                13,
+                6,
+                COLOR_DARK_GREY
+            );
+        }
+    }
+}
+
+
+// ============================================================
+// DRAW PLAYER
+// ============================================================
+
+void drawPlayer(
+    int16_t x,
+    int16_t y
+)
+{
+    // Mũi
+    tft.fillTriangle(
+        x,
+        y - 13,
+
+        x - 6,
+        y + 6,
+
+        x + 6,
+        y + 6,
+
+        COLOR_PLAYER
+    );
+
+
+    // Cánh
+    tft.fillTriangle(
+        x,
+        y - 2,
+
+        x - 12,
+        y + 7,
+
+        x + 12,
+        y + 7,
+
+        COLOR_PLAYER
+    );
+
+
+    // Thân
+    tft.fillRect(
+        x - 2,
+        y - 6,
+
+        5,
+        19,
+
+        ST77XX_WHITE
+    );
+
+
+    // Đuôi
+    tft.fillTriangle(
+        x,
+        y + 5,
+
+        x - 6,
+        y + 13,
+
+        x + 6,
+        y + 13,
+
+        COLOR_PLAYER
+    );
+}
+
+
+// ============================================================
+// ERASE PLAYER
+// ============================================================
+
+void erasePlayer()
+{
+    if (!player.wasDrawn)
+    {
+        return;
+    }
+
+
+    tft.fillRect(
+        player.oldX - 14,
+        player.oldY - 15,
+
+        29,
+        31,
+
+        ST77XX_BLACK
+    );
+}
+
+
+// ============================================================
+// DRAW ENEMY
+// ============================================================
+
+void drawEnemy(
+    int16_t x,
+    int16_t y
+)
+{
+    // Mũi hướng xuống
+    tft.fillTriangle(
+        x,
+        y + 11,
+
+        x - 6,
+        y - 6,
+
+        x + 6,
+        y - 6,
+
+        COLOR_ENEMY
+    );
+
+
+    // Cánh
+    tft.fillTriangle(
+        x,
+        y + 1,
+
+        x - 10,
+        y - 5,
+
+        x + 10,
+        y - 5,
+
+        COLOR_ENEMY
+    );
+
+
+    // Thân
+    tft.fillRect(
+        x - 2,
+        y - 10,
+
+        5,
+        18,
+
+        ST77XX_YELLOW
+    );
+}
+
+
+// ============================================================
+// DRAW BULLET
+// ============================================================
+
+void drawBullet(
+    int16_t x,
+    int16_t y
+)
+{
+    tft.fillRect(
+        x - 1,
+        y - 4,
+
+        3,
+        8,
+
+        COLOR_BULLET
+    );
+}
+
+
+// ============================================================
+// CLEAR OBJECTS
+// ============================================================
+
+void clearObjects()
+{
+    for (
+        uint8_t i = 0;
+        i < MAX_BULLETS;
+        i++
+    )
+    {
+        bullets[i].active = false;
+        bullets[i].wasDrawn = false;
+    }
+
+
+    for (
+        uint8_t i = 0;
+        i < MAX_ENEMIES;
+        i++
+    )
+    {
+        enemies[i].active = false;
+        enemies[i].wasDrawn = false;
+    }
+}
+
+
+// ============================================================
+// FIRE BULLET
+// ============================================================
+
+void fireBullet()
+{
+    for (
+        uint8_t i = 0;
+        i < MAX_BULLETS;
+        i++
+    )
+    {
+        if (bullets[i].active)
+        {
+            continue;
+        }
+
+
+        bullets[i].active = true;
+        bullets[i].wasDrawn = false;
+
+        bullets[i].x = player.x;
+        bullets[i].y = player.y - 15;
+
+        bullets[i].oldX =
+            static_cast<int16_t>(
+                bullets[i].x
+            );
+
+        bullets[i].oldY =
+            static_cast<int16_t>(
+                bullets[i].y
+            );
+
+        return;
+    }
+}
+
+
+// ============================================================
+// AUTO FIRE
+// ============================================================
+
+void updateAutoFire()
+{
+    uint32_t now = millis();
+
+
+    if (
+        now - lastFireTime >=
+        FIRE_INTERVAL_MS
+    )
+    {
+        lastFireTime = now;
+
+        fireBullet();
+    }
+}
+
+
+// ============================================================
+// SPAWN ENEMY
+// ============================================================
+
+void spawnEnemy()
+{
+    for (
+        uint8_t i = 0;
+        i < MAX_ENEMIES;
+        i++
+    )
+    {
+        if (enemies[i].active)
+        {
+            continue;
+        }
+
+
+        enemies[i].active = true;
+        enemies[i].wasDrawn = false;
+
+
+        enemies[i].x = random(
+            15,
+            SCREEN_W - 15
+        );
+
+
+        enemies[i].y =
+            GAME_TOP + 12;
+
+
+        // Tốc độ dựa theo level
+        enemies[i].speed =
+            static_cast<float>(
+                random(
+                    getCurrentEnemySpeedMin(),
+                    getCurrentEnemySpeedMax() + 1
+                )
+            );
+
+
+        enemies[i].oldX =
+            static_cast<int16_t>(
+                enemies[i].x
+            );
+
+        enemies[i].oldY =
+            static_cast<int16_t>(
+                enemies[i].y
+            );
+
+
+        return;
+    }
+}
+
+
+// ============================================================
+// UPDATE ENEMY SPAWNER
+// ============================================================
+
+void updateEnemySpawner()
+{
+    uint32_t now = millis();
+
+
+    if (
+        now - lastEnemySpawnTime >=
+        getCurrentSpawnInterval()
+    )
+    {
+        lastEnemySpawnTime = now;
+
+        spawnEnemy();
+    }
+}
+
+
+// ============================================================
+// RECT COLLISION
+// ============================================================
+
+bool rectCollision(
+    float ax,
+    float ay,
+    float halfAw,
+    float halfAh,
+
+    float bx,
+    float by,
+    float halfBw,
+    float halfBh
+)
+{
+    return (
+        fabsf(ax - bx) <=
+        (halfAw + halfBw)
+    )
+    &&
+    (
+        fabsf(ay - by) <=
+        (halfAh + halfBh)
+    );
+}
+
+
+// ============================================================
+// PLAYER DAMAGE
+// ============================================================
+
+void damagePlayer()
+{
+    if (player.hp == 0)
+    {
+        return;
+    }
+
+
+    player.hp--;
+
+
+    Serial.print("PLAYER HIT! HP=");
+    Serial.println(player.hp);
+
+
+    drawHeader();
+
+
+    if (player.hp == 0)
+    {
+        gameState = GameState::LOSS;
+    }
+}
+
+
+// ============================================================
+// UPDATE PLAYER
+// ============================================================
+
+void updatePlayer(float dt)
+{
+    const float velocityX =
+        (
+            static_cast<float>(outputX) /
+            1000.0f
+        )
+        * PLAYER_MAX_SPEED;
+
+
+    const float velocityY =
+        (
+            static_cast<float>(outputY) /
+            1000.0f
+        )
+        * PLAYER_MAX_SPEED;
+
+
+    // X dương -> phải
+    player.x += velocityX * dt;
+
+
+    // Y dương -> tiến lên
+    player.y -= velocityY * dt;
+
+
+    player.x = constrain(
+        player.x,
+        15.0f,
+        SCREEN_W - 16.0f
+    );
+
+
+    player.y = constrain(
+        player.y,
+        GAME_TOP + 16.0f,
+        SCREEN_H - 16.0f
+    );
+}
+
+
+// ============================================================
+// UPDATE BULLETS
+// ============================================================
+
+void updateBullets(float dt)
+{
+    for (
+        uint8_t i = 0;
+        i < MAX_BULLETS;
+        i++
+    )
+    {
+        Bullet& bullet =
+            bullets[i];
+
+
+        if (!bullet.active)
+        {
+            continue;
+        }
+
+
+        bullet.y -=
+            BULLET_SPEED * dt;
+
+
+        if (bullet.y < GAME_TOP - 10)
+        {
+            bullet.active = false;
+        }
+    }
+}
+
+
+// ============================================================
+// UPDATE ENEMIES
+// ============================================================
+
+void updateEnemies(float dt)
+{
+    for (
+        uint8_t i = 0;
+        i < MAX_ENEMIES;
+        i++
+    )
+    {
+        Enemy& enemy =
+            enemies[i];
+
+
+        if (!enemy.active)
+        {
+            continue;
+        }
+
+
+        enemy.y +=
+            enemy.speed * dt;
+
+
+        // ----------------------------------------------------
+        // ĐỊCH CHẠM PLAYER
+        // ----------------------------------------------------
+
+        if (
+            rectCollision(
+                enemy.x,
+                enemy.y,
+                9,
+                10,
+
+                player.x,
+                player.y,
+                PLAYER_HALF_W,
+                PLAYER_HALF_H
+            )
+        )
+        {
+            enemy.active = false;
+
+            damagePlayer();
+
+            continue;
+        }
+
+
+        // ----------------------------------------------------
+        // ĐỊCH LỌT XUỐNG ĐÁY
+        // ----------------------------------------------------
+
+        if (enemy.y > SCREEN_H + 15)
+        {
+            enemy.active = false;
+
+            damagePlayer();
+        }
+    }
+}
+
+
+// ============================================================
+// BULLET VS ENEMY
+// ============================================================
+
+void checkBulletEnemyCollisions()
+{
+    for (
+        uint8_t b = 0;
+        b < MAX_BULLETS;
+        b++
+    )
+    {
+        Bullet& bullet =
+            bullets[b];
+
+
+        if (!bullet.active)
+        {
+            continue;
+        }
+
+
+        for (
+            uint8_t e = 0;
+            e < MAX_ENEMIES;
+            e++
+        )
+        {
+            Enemy& enemy =
+                enemies[e];
+
+
+            if (!enemy.active)
+            {
+                continue;
+            }
+
+
+            if (
+                rectCollision(
+                    bullet.x,
+                    bullet.y,
+                    2,
+                    5,
+
+                    enemy.x,
+                    enemy.y,
+                    10,
+                    11
+                )
+            )
+            {
+                bullet.active = false;
+
+                enemy.active = false;
+
+
+                // Tổng score
+                score++;
+
+
+                // Kill của màn hiện tại
+                levelKills++;
+
+
+                Serial.print("ENEMY DESTROYED! LEVEL=");
+                Serial.print(currentLevel + 1);
+
+                Serial.print(" KILLS=");
+                Serial.print(levelKills);
+
+                Serial.print("/");
+                Serial.print(getCurrentKillTarget());
+
+                Serial.print(" SCORE=");
+                Serial.println(score);
+
+
+                drawHeader();
+
+
+                // Đủ kill để qua màn
+                if (
+                    levelKills >=
+                    getCurrentKillTarget()
+                )
+                {
+                    gameState =
+                        GameState::LEVEL_CLEAR;
+                }
+
+
+                break;
+            }
+        }
+    }
+}
+
+
+// ============================================================
+// ERASE OLD OBJECTS
+// ============================================================
+
+void eraseOldObjects()
+{
+    // PLAYER
+    erasePlayer();
+
+
+    // BULLETS
+    for (
+        uint8_t i = 0;
+        i < MAX_BULLETS;
+        i++
+    )
+    {
+        Bullet& bullet =
+            bullets[i];
+
+
+        if (!bullet.wasDrawn)
+        {
+            continue;
+        }
+
+
+        tft.fillRect(
+            bullet.oldX - 2,
+            bullet.oldY - 5,
+
+            5,
+            11,
+
+            ST77XX_BLACK
+        );
+    }
+
+
+    // ENEMIES
+    for (
+        uint8_t i = 0;
+        i < MAX_ENEMIES;
+        i++
+    )
+    {
+        Enemy& enemy =
+            enemies[i];
+
+
+        if (!enemy.wasDrawn)
+        {
+            continue;
+        }
+
+
+        tft.fillRect(
+            enemy.oldX - 12,
+            enemy.oldY - 13,
+
+            25,
+            27,
+
+            ST77XX_BLACK
+        );
+    }
+}
+
+
+// ============================================================
+// DRAW CURRENT OBJECTS
+// ============================================================
+
+void drawCurrentObjects()
+{
+    // --------------------------------------------------------
+    // ENEMIES
+    // --------------------------------------------------------
+
+    for (
+        uint8_t i = 0;
+        i < MAX_ENEMIES;
+        i++
+    )
+    {
+        Enemy& enemy =
+            enemies[i];
+
+
+        if (!enemy.active)
+        {
+            enemy.wasDrawn = false;
+
+            continue;
+        }
+
+
+        const int16_t x =
+            static_cast<int16_t>(
+                enemy.x
+            );
+
+        const int16_t y =
+            static_cast<int16_t>(
+                enemy.y
+            );
+
+
+        drawEnemy(
+            x,
+            y
+        );
+
+
+        enemy.oldX = x;
+        enemy.oldY = y;
+
+        enemy.wasDrawn = true;
+    }
+
+
+    // --------------------------------------------------------
+    // BULLETS
+    // --------------------------------------------------------
+
+    for (
+        uint8_t i = 0;
+        i < MAX_BULLETS;
+        i++
+    )
+    {
+        Bullet& bullet =
+            bullets[i];
+
+
+        if (!bullet.active)
+        {
+            bullet.wasDrawn = false;
+
+            continue;
+        }
+
+
+        const int16_t x =
+            static_cast<int16_t>(
+                bullet.x
+            );
+
+        const int16_t y =
+            static_cast<int16_t>(
+                bullet.y
+            );
+
+
+        drawBullet(
+            x,
+            y
+        );
+
+
+        bullet.oldX = x;
+        bullet.oldY = y;
+
+        bullet.wasDrawn = true;
+    }
+
+
+    // --------------------------------------------------------
+    // PLAYER
+    // --------------------------------------------------------
+
+    const int16_t playerDrawX =
+        static_cast<int16_t>(
+            player.x
+        );
+
+    const int16_t playerDrawY =
+        static_cast<int16_t>(
+            player.y
+        );
+
+
+    drawPlayer(
+        playerDrawX,
+        playerDrawY
+    );
+
+
+    player.oldX =
+        playerDrawX;
+
+    player.oldY =
+        playerDrawY;
+
+    player.wasDrawn = true;
+}
+
+
+// ============================================================
+// RENDER GAME
+//
+// Đây là bản đã sửa và mày xác nhận chạy được.
+// KHÔNG bọc startWrite/endWrite.
+// ============================================================
+
+void renderGame()
+{
+    const uint32_t now =
+        millis();
+
+
+    if (
+        now - lastRenderMs <
+        RENDER_INTERVAL_MS
+    )
+    {
+        return;
+    }
+
+
+    lastRenderMs = now;
+
+
+    eraseOldObjects();
+
+    drawCurrentObjects();
+}
+
+
+// ============================================================
+// COUNTDOWN
+// ============================================================
+
+void showCountdown()
+{
+    for (
+        int number = 3;
+        number >= 1;
+        number--
+    )
+    {
+        tft.fillScreen(
+            ST77XX_BLACK
+        );
+
+
+        tft.setTextWrap(false);
+
+        tft.setTextSize(8);
+
+        tft.setTextColor(
+            ST77XX_CYAN,
+            ST77XX_BLACK
+        );
+
+
+        tft.setCursor(
+            135,
+            80
+        );
+
+
+        tft.print(number);
+
+
+        delay(600);
+    }
+}
+
+
+// ============================================================
+// LEVEL INTRO
+// ============================================================
+
+void showLevelIntro()
+{
+    tft.fillScreen(
+        ST77XX_BLACK
+    );
+
+
+    // LEVEL X
+    tft.setTextColor(
+        ST77XX_CYAN,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(5);
+
+    tft.setCursor(
+        52,
+        45
+    );
+
+    tft.print("LEVEL ");
+
+    tft.print(
+        currentLevel + 1
+    );
+
+
+    // TARGET
+    tft.setTextColor(
+        ST77XX_YELLOW,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(3);
+
+    tft.setCursor(
+        52,
+        120
+    );
+
+    tft.print("DESTROY ");
+
+    tft.print(
+        getCurrentKillTarget()
+    );
+
+
+    // ENEMIES
+    tft.setTextColor(
+        ST77XX_WHITE,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(2);
+
+    tft.setCursor(
+        105,
+        175
+    );
+
+    tft.print("ENEMIES");
+
+
+    delay(1500);
+}
+
+
+// ============================================================
+// LEVEL CLEAR SCREEN
+// ============================================================
+
+void showLevelClearScreen()
+{
+    tft.fillScreen(
+        ST77XX_BLACK
+    );
+
+
+    tft.setTextColor(
+        ST77XX_GREEN,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(4);
+
+    tft.setCursor(
+        32,
+        55
+    );
+
+    tft.print("LEVEL ");
+
+    tft.print(
+        currentLevel + 1
+    );
+
+
+    tft.setCursor(
+        72,
+        105
+    );
+
+    tft.print("CLEAR");
+
+
+    tft.setTextSize(2);
+
+    tft.setTextColor(
+        ST77XX_YELLOW,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(
+        100,
+        180
+    );
+
+    tft.print("SCORE: ");
+
+    tft.print(score);
+
+
+    delay(2000);
+}
+
+
+// ============================================================
+// WIN SCREEN
+// ============================================================
+
+void showWinScreen()
+{
+    tft.fillScreen(
+        ST77XX_BLACK
+    );
+
+
+    tft.setTextColor(
+        ST77XX_GREEN,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(5);
+
+    tft.setCursor(
+        48,
+        45
+    );
+
+    tft.print("YOU WIN");
+
+
+    tft.setTextColor(
+        ST77XX_YELLOW,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(3);
+
+    tft.setCursor(
+        65,
+        125
+    );
+
+    tft.print("SCORE: ");
+
+    tft.print(score);
+
+
+    tft.setTextColor(
+        ST77XX_WHITE,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(2);
+
+    tft.setCursor(
+        62,
+        190
+    );
+
+    tft.print("ALL 3 LEVELS CLEAR");
+
+
+    delay(4000);
+}
+
+
+// ============================================================
+// LOSS SCREEN
+// ============================================================
+
+void showLossScreen()
+{
+    tft.fillScreen(
+        ST77XX_BLACK
+    );
+
+
+    tft.setTextColor(
+        ST77XX_RED,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(5);
+
+    tft.setCursor(
+        35,
+        45
+    );
+
+    tft.print("YOU LOSE");
+
+
+    tft.setTextColor(
+        ST77XX_YELLOW,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(3);
+
+    tft.setCursor(
+        65,
+        120
+    );
+
+    tft.print("SCORE: ");
+
+    tft.print(score);
+
+
+    tft.setTextSize(2);
+
+    tft.setTextColor(
+        ST77XX_WHITE,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(
+        95,
+        175
+    );
+
+    tft.print("LEVEL ");
+
+    tft.print(
+        currentLevel + 1
+    );
+
+
+    delay(3500);
+}
+
+
+// ============================================================
+// RESET PLAYER POSITION
+// ============================================================
+
+void resetPlayerPosition()
+{
+    player.x =
+        SCREEN_W / 2.0f;
+
+    player.y =
+        190.0f;
+
+
+    player.oldX =
+        static_cast<int16_t>(
+            player.x
+        );
+
+    player.oldY =
+        static_cast<int16_t>(
+            player.y
+        );
+
+    player.wasDrawn = false;
+}
+
+
+// ============================================================
+// START CURRENT LEVEL
+//
+// HP KHÔNG reset giữa các level.
+// Chỉ game mới hoàn toàn mới reset HP về 3.
+// ============================================================
+
+void startCurrentLevel()
+{
+    levelKills = 0;
+
+
+    clearObjects();
+
+    resetPlayerPosition();
+
+
+    lastFireTime =
+        millis();
+
+    lastEnemySpawnTime =
+        millis();
+
+    lastRenderMs = 0;
+
+    lastUpdateUs =
+        micros();
+
+
+    showLevelIntro();
+
+    showCountdown();
+
+
+    tft.fillScreen(
+        ST77XX_BLACK
+    );
+
+
+    drawHeader();
+
+
+    drawPlayer(
+        static_cast<int16_t>(
+            player.x
+        ),
+
+        static_cast<int16_t>(
+            player.y
+        )
+    );
+
+
+    player.oldX =
+        static_cast<int16_t>(
+            player.x
+        );
+
+    player.oldY =
+        static_cast<int16_t>(
+            player.y
+        );
+
+    player.wasDrawn = true;
+
+
+    gameState =
+        GameState::PLAYING;
+
+
+    Serial.println();
+    Serial.println("==============================");
+
+    Serial.print("START LEVEL ");
+    Serial.println(currentLevel + 1);
+
+    Serial.print("TARGET KILLS = ");
+    Serial.println(getCurrentKillTarget());
+
+    Serial.print("ENEMY SPEED = ");
+    Serial.print(getCurrentEnemySpeedMin());
+
+    Serial.print(" -> ");
+    Serial.println(getCurrentEnemySpeedMax());
+
+    Serial.println("==============================");
+}
+
+
+// ============================================================
+// START NEW GAME
+// ============================================================
+
+void startNewGame()
+{
+    score = 0;
+
+    currentLevel = 0;
+
+    levelKills = 0;
+
+
+    player.hp = 3;
+
+
+    startCurrentLevel();
+}
+
+
+// ============================================================
+// UPDATE GAME
+// ============================================================
+
+void updateGame()
+{
+    const uint32_t nowUs =
+        micros();
+
+
+    float dt =
+        (
+            nowUs - lastUpdateUs
+        )
+        / 1000000.0f;
+
+
+    lastUpdateUs = nowUs;
+
+
+    // Chống nhảy nếu bị pause lâu
+    if (dt > 0.05f)
+    {
+        dt = 0.05f;
+    }
+
+
+    // Gimbal
+    updateGimbal();
+
+
+    // Player
+    updatePlayer(dt);
+
+
+    // Bắn tự động
+    updateAutoFire();
+
+
+    // Sinh địch
+    updateEnemySpawner();
+
+
+    // Di chuyển
+    updateBullets(dt);
+
+    updateEnemies(dt);
+
+
+    // Nếu vừa chết thì dừng xử lý frame
+    if (gameState != GameState::PLAYING)
+    {
+        return;
+    }
+
+
+    // Va chạm đạn/địch
+    checkBulletEnemyCollisions();
+
+
+    // Nếu vừa clear level
+    if (gameState != GameState::PLAYING)
+    {
+        return;
+    }
+
+
+    // Render
+    renderGame();
+}
+
+
+// ============================================================
+// DEBUG
+// ============================================================
+
+void printDebug()
+{
+    static uint32_t lastDebugMs = 0;
+
+
+    const uint32_t now =
+        millis();
+
+
+    if (
+        now - lastDebugMs <
+        500
+    )
+    {
+        return;
+    }
+
+
+    lastDebugMs = now;
+
+
+    uint8_t activeEnemies = 0;
+
+
+    for (
+        uint8_t i = 0;
+        i < MAX_ENEMIES;
+        i++
+    )
+    {
+        if (enemies[i].active)
+        {
+            activeEnemies++;
+        }
+    }
+
+
+    Serial.print("LEVEL=");
+    Serial.print(currentLevel + 1);
+
+    Serial.print(" KILLS=");
+    Serial.print(levelKills);
+
+    Serial.print("/");
+    Serial.print(getCurrentKillTarget());
+
+    Serial.print(" | GIMBAL X=");
+    Serial.print(outputX);
+
+    Serial.print(" Y=");
+    Serial.print(outputY);
+
+    Serial.print(" | PLAYER=");
+    Serial.print(player.x, 1);
+
+    Serial.print(",");
+    Serial.print(player.y, 1);
+
+    Serial.print(" | ENEMIES=");
+    Serial.print(activeEnemies);
+
+    Serial.print(" | SCORE=");
+    Serial.print(score);
+
+    Serial.print(" | HP=");
+    Serial.println(player.hp);
+}
+
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup()
+{
+    Serial.begin(115200);
+
+
+    analogReadResolution(12);
+
+
+    pinMode(
+        GIMBAL_X_PIN,
+        INPUT
+    );
+
+
+    pinMode(
+        GIMBAL_Y_PIN,
+        INPUT
+    );
+
+
+    delay(500);
+
+
+    Serial.println();
+    Serial.println(
+        "ESP32-S3 3 LEVEL GIMBAL SHOOTER"
+    );
+
+
+    // --------------------------------------------------------
+    // SPI
+    // --------------------------------------------------------
+
+    SPI.begin(
+        TFT_SCLK,
+        TFT_MISO,
+        TFT_MOSI,
+        TFT_CS
+    );
+
+
+    // --------------------------------------------------------
+    // TFT
+    // --------------------------------------------------------
+
+    tft.init(
+        240,
+        320,
+        SPI_MODE0
+    );
+
+
+    // Landscape
+    tft.setRotation(1);
+
+
+    // Đúng màu với panel của mày
+    tft.invertDisplay(false);
+
+
+    // --------------------------------------------------------
+    // COLORS
+    // --------------------------------------------------------
+
+    COLOR_DARK_GREY =
+        tft.color565(
+            55,
+            55,
+            55
+        );
+
+
+    COLOR_PLAYER =
+        tft.color565(
+            0,
+            190,
+            255
+        );
+
+
+    COLOR_ENEMY =
+        tft.color565(
+            255,
+            70,
+            40
+        );
+
+
+    COLOR_BULLET =
+        tft.color565(
+            255,
+            240,
+            40
+        );
+
+
+    // --------------------------------------------------------
+    // RANDOM
+    // --------------------------------------------------------
+
+    randomSeed(
+        micros()
+    );
+
+
+    // --------------------------------------------------------
+    // START GAME
+    // --------------------------------------------------------
+
+    startNewGame();
+}
+
+
+// ============================================================
+// LOOP
+// ============================================================
+
+void loop()
+{
+    switch (gameState)
+    {
+        // ====================================================
+        // ĐANG CHƠI
+        // ====================================================
+
+        case GameState::PLAYING:
+        {
+            updateGame();
+
+            printDebug();
+
+            break;
+        }
+
+
+        // ====================================================
+        // QUA MÀN
+        // ====================================================
+
+        case GameState::LEVEL_CLEAR:
+        {
+            showLevelClearScreen();
+
+
+            // Vừa clear Level 3
+            if (
+                currentLevel >=
+                TOTAL_LEVELS - 1
+            )
+            {
+                gameState =
+                    GameState::WIN;
+            }
+
+            // Sang level tiếp
+            else
+            {
+                currentLevel++;
+
+                startCurrentLevel();
+            }
+
+
+            break;
+        }
+
+
+        // ====================================================
+        // WIN
+        // ====================================================
+
+        case GameState::WIN:
+        {
+            showWinScreen();
+
+            // Tự reset game
+            startNewGame();
+
+            break;
+        }
+
+
+        // ====================================================
+        // LOSS
+        // ====================================================
+
+        case GameState::LOSS:
+        {
+            showLossScreen();
+
+            // Tự reset game
+            startNewGame();
+
+            break;
+        }
+    }
+}

@@ -1,0 +1,853 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <LittleFS.h>
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include <JPEGDEC.h>
+
+#include <vector>
+
+// =====================================================
+// TFT ST7789 2.8 inch 240x320
+// ESP32-S3 DevKitC-1
+// =====================================================
+
+#define TFT_CS    10
+#define TFT_DC     8
+#define TFT_RST    7
+
+#define TFT_MOSI  11
+#define TFT_SCLK  12
+#define TFT_MISO  -1
+
+// =====================================================
+// VIDEO
+// =====================================================
+
+#define VIDEO_PATH "/koi24.mjpeg"
+
+// 24 FPS:
+// 1,000,000 / 24 = 41,666 us mỗi frame
+constexpr uint32_t TARGET_FPS = 24;
+constexpr uint32_t FRAME_INTERVAL_US =
+    1000000UL / TARGET_FPS;
+
+// Video 320x180 đặt giữa TFT 320x240
+constexpr int16_t VIDEO_X = 0;
+constexpr int16_t VIDEO_Y = 30;
+
+// Khi quét file MJPEG, đọc mỗi lần 32 KB
+constexpr size_t SCAN_BUFFER_SIZE =
+    32 * 1024;
+
+// =====================================================
+// TFT
+// =====================================================
+
+Adafruit_ST7789 tft(
+    &SPI,
+    TFT_CS,
+    TFT_DC,
+    TFT_RST
+);
+
+// =====================================================
+// JPEG DECODER
+// =====================================================
+
+JPEGDEC jpeg;
+
+// =====================================================
+// THÔNG TIN MỖI FRAME
+// =====================================================
+
+struct FrameInfo
+{
+    uint32_t offset;
+    uint32_t size;
+};
+
+std::vector<FrameInfo> frameIndex;
+
+// Buffer chứa một JPEG frame
+uint8_t* jpegBuffer = nullptr;
+
+// Frame lớn nhất tìm được trong file
+size_t maxFrameSize = 0;
+
+// =====================================================
+// CALLBACK JPEGDEC
+//
+// JPEGDEC đưa block RGB565 vào đây.
+// Ta đẩy thẳng block ra TFT.
+// =====================================================
+
+int jpegDraw(JPEGDRAW* pDraw)
+{
+    if (pDraw == nullptr)
+    {
+        return 0;
+    }
+
+    if (
+        pDraw->x >= tft.width() ||
+        pDraw->y >= tft.height()
+    )
+    {
+        return 0;
+    }
+
+    const uint32_t pixelCount =
+        static_cast<uint32_t>(pDraw->iWidth) *
+        static_cast<uint32_t>(pDraw->iHeight);
+
+    tft.setAddrWindow(
+        pDraw->x,
+        pDraw->y,
+        pDraw->iWidth,
+        pDraw->iHeight
+    );
+
+    // JPEGDEC xuất RGB565_BIG_ENDIAN
+    tft.writePixels(
+        pDraw->pPixels,
+        pixelCount,
+        true,   // block
+        true    // big endian
+    );
+
+    return 1;
+}
+
+// =====================================================
+// HIỆN LỖI
+// =====================================================
+
+void showError(const char* message)
+{
+    tft.fillScreen(ST77XX_BLACK);
+
+    tft.setTextWrap(false);
+
+    tft.setTextColor(ST77XX_RED);
+    tft.setTextSize(3);
+    tft.setCursor(20, 50);
+    tft.println("ERROR");
+
+    tft.setTextColor(ST77XX_WHITE);
+    tft.setTextSize(2);
+    tft.setCursor(10, 110);
+    tft.println(message);
+}
+
+// =====================================================
+// QUÉT MJPEG VÀ LẬP INDEX
+//
+// Chỉ thực hiện một lần khi khởi động.
+//
+// Tìm:
+//
+// FF D8 = JPEG Start Of Image
+// FF D9 = JPEG End Of Image
+//
+// Sau đó lưu:
+//
+// offset frame
+// kích thước frame
+// =====================================================
+
+bool buildFrameIndex(File& videoFile)
+{
+    Serial.println();
+    Serial.println("==============================");
+    Serial.println("BUILDING MJPEG FRAME INDEX");
+    Serial.println("==============================");
+
+    frameIndex.clear();
+    maxFrameSize = 0;
+
+    if (!videoFile.seek(0))
+    {
+        Serial.println("ERROR: Cannot seek video");
+        return false;
+    }
+
+    uint8_t* scanBuffer =
+        static_cast<uint8_t*>(
+            malloc(SCAN_BUFFER_SIZE)
+        );
+
+    if (scanBuffer == nullptr)
+    {
+        Serial.println(
+            "ERROR: Cannot allocate scan buffer"
+        );
+
+        return false;
+    }
+
+    uint32_t globalPosition = 0;
+
+    bool insideFrame = false;
+
+    uint32_t frameStart = 0;
+
+    uint8_t previousByte = 0;
+
+    bool havePreviousByte = false;
+
+    uint32_t lastProgress = 0;
+
+    while (true)
+    {
+        const size_t bytesRead =
+            videoFile.read(
+                scanBuffer,
+                SCAN_BUFFER_SIZE
+            );
+
+        if (bytesRead == 0)
+        {
+            break;
+        }
+
+        for (size_t i = 0; i < bytesRead; i++)
+        {
+            const uint8_t currentByte =
+                scanBuffer[i];
+
+            const uint32_t absolutePosition =
+                globalPosition +
+                static_cast<uint32_t>(i);
+
+            if (havePreviousByte)
+            {
+                // -----------------------------
+                // JPEG START: FF D8
+                // -----------------------------
+
+                if (
+                    !insideFrame &&
+                    previousByte == 0xFF &&
+                    currentByte == 0xD8
+                )
+                {
+                    frameStart =
+                        absolutePosition - 1;
+
+                    insideFrame = true;
+                }
+
+                // -----------------------------
+                // JPEG END: FF D9
+                // -----------------------------
+
+                else if (
+                    insideFrame &&
+                    previousByte == 0xFF &&
+                    currentByte == 0xD9
+                )
+                {
+                    const uint32_t frameSize =
+                        absolutePosition -
+                        frameStart +
+                        1;
+
+                    frameIndex.push_back(
+                        {
+                            frameStart,
+                            frameSize
+                        }
+                    );
+
+                    if (frameSize > maxFrameSize)
+                    {
+                        maxFrameSize =
+                            frameSize;
+                    }
+
+                    insideFrame = false;
+                }
+            }
+
+            previousByte = currentByte;
+            havePreviousByte = true;
+        }
+
+        globalPosition +=
+            static_cast<uint32_t>(bytesRead);
+
+        // In tiến độ mỗi khoảng 256 KB
+        if (
+            globalPosition - lastProgress >=
+            256 * 1024
+        )
+        {
+            Serial.print("Scanned: ");
+            Serial.print(globalPosition);
+            Serial.println(" bytes");
+
+            lastProgress = globalPosition;
+        }
+    }
+
+    free(scanBuffer);
+
+    videoFile.seek(0);
+
+    Serial.println();
+    Serial.print("Frames found: ");
+    Serial.println(frameIndex.size());
+
+    Serial.print("Largest frame: ");
+    Serial.print(maxFrameSize);
+    Serial.println(" bytes");
+
+    Serial.println("==============================");
+
+    return !frameIndex.empty();
+}
+
+// =====================================================
+// ĐỌC MỘT FRAME BẰNG BULK READ
+//
+// Không còn:
+// videoFile.read() từng byte
+//
+// Mà là:
+// seek()
+// rồi read() cả JPEG một lần.
+// =====================================================
+
+bool readFrameFast(
+    File& videoFile,
+    size_t frameNumber,
+    size_t& actualSize
+)
+{
+    actualSize = 0;
+
+    if (frameNumber >= frameIndex.size())
+    {
+        return false;
+    }
+
+    const FrameInfo& info =
+        frameIndex[frameNumber];
+
+    if (info.size > maxFrameSize)
+    {
+        return false;
+    }
+
+    if (!videoFile.seek(info.offset))
+    {
+        return false;
+    }
+
+    actualSize = videoFile.read(
+        jpegBuffer,
+        info.size
+    );
+
+    return actualSize == info.size;
+}
+
+// =====================================================
+// DECODE + VẼ MỘT FRAME
+// =====================================================
+
+bool drawJpegFrame(
+    uint8_t* frameData,
+    size_t frameSize,
+    uint32_t& decodeDrawTimeUs
+)
+{
+    if (!jpeg.openRAM(
+            frameData,
+            static_cast<int>(frameSize),
+            jpegDraw))
+    {
+        return false;
+    }
+
+    // Đúng byte order cho TFT SPI hiện tại
+    jpeg.setPixelType(
+        RGB565_BIG_ENDIAN
+    );
+
+    const uint32_t startUs =
+        micros();
+
+    // Giữ một SPI transaction cho toàn frame
+    tft.startWrite();
+
+    const int result = jpeg.decode(
+        VIDEO_X,
+        VIDEO_Y,
+        0
+    );
+
+    tft.endWrite();
+
+    decodeDrawTimeUs =
+        micros() - startUs;
+
+    jpeg.close();
+
+    return result == 1;
+}
+
+// =====================================================
+// CHỜ ĐẾN ĐÚNG THỜI ĐIỂM FRAME
+//
+// Tránh delayMicroseconds() một cục quá lớn.
+// =====================================================
+
+void waitUntilMicros(uint32_t targetTime)
+{
+    while (true)
+    {
+        const int32_t remaining =
+            static_cast<int32_t>(
+                targetTime - micros()
+            );
+
+        if (remaining <= 0)
+        {
+            break;
+        }
+
+        if (remaining > 2000)
+        {
+            delayMicroseconds(1000);
+        }
+        else
+        {
+            delayMicroseconds(
+                static_cast<uint32_t>(
+                    remaining
+                )
+            );
+        }
+    }
+}
+
+// =====================================================
+// PHÁT VIDEO
+// =====================================================
+
+void playVideo()
+{
+    File videoFile = LittleFS.open(
+        VIDEO_PATH,
+        "r"
+    );
+
+    if (!videoFile)
+    {
+        Serial.println(
+            "ERROR: Cannot open video!"
+        );
+
+        showError(
+            "Cannot open video"
+        );
+
+        return;
+    }
+
+    Serial.println();
+    Serial.println("==============================");
+    Serial.println("24 FPS VIDEO START");
+    Serial.println("==============================");
+
+    Serial.print("Video size: ");
+    Serial.print(videoFile.size());
+    Serial.println(" bytes");
+
+    // =================================================
+    // TIMER
+    // =================================================
+
+    uint32_t nextFrameTimeUs =
+        micros();
+
+    uint32_t totalFrames = 0;
+
+    uint32_t fpsCounter = 0;
+
+    uint32_t fpsStartMs =
+        millis();
+
+    size_t currentFrame = 0;
+
+    tft.fillScreen(ST77XX_BLACK);
+
+    // =================================================
+    // PLAY LOOP
+    // =================================================
+
+    while (true)
+    {
+        // ---------------------------------------------
+        // HẾT VIDEO -> LOOP LẠI
+        // ---------------------------------------------
+
+        if (currentFrame >= frameIndex.size())
+        {
+            Serial.println();
+            Serial.println("VIDEO END -> LOOP");
+
+            currentFrame = 0;
+
+            nextFrameTimeUs = micros();
+        }
+
+        // ---------------------------------------------
+        // ĐỌC FRAME BẰNG BULK READ
+        // ---------------------------------------------
+
+        size_t frameSize = 0;
+
+        const uint32_t readStartUs =
+            micros();
+
+        const bool readOK =
+            readFrameFast(
+                videoFile,
+                currentFrame,
+                frameSize
+            );
+
+        const uint32_t readTimeUs =
+            micros() - readStartUs;
+
+        if (!readOK)
+        {
+            Serial.print(
+                "ERROR reading frame "
+            );
+
+            Serial.println(currentFrame);
+
+            currentFrame++;
+
+            continue;
+        }
+
+        // ---------------------------------------------
+        // CHỜ ĐÚNG THỜI ĐIỂM FRAME
+        //
+        // Frame đã được đọc sẵn vào RAM,
+        // nên thời gian idle được tận dụng.
+        // ---------------------------------------------
+
+        waitUntilMicros(
+            nextFrameTimeUs
+        );
+
+        // ---------------------------------------------
+        // DECODE + DRAW
+        // ---------------------------------------------
+
+        uint32_t drawTimeUs = 0;
+
+        const bool drawOK =
+            drawJpegFrame(
+                jpegBuffer,
+                frameSize,
+                drawTimeUs
+            );
+
+        if (!drawOK)
+        {
+            Serial.print(
+                "JPEG decode failed at frame "
+            );
+
+            Serial.println(currentFrame);
+        }
+
+        totalFrames++;
+        fpsCounter++;
+        currentFrame++;
+
+        // ---------------------------------------------
+        // LỊCH FRAME TIẾP THEO
+        // ---------------------------------------------
+
+        nextFrameTimeUs +=
+            FRAME_INTERVAL_US;
+
+        // Nếu trễ quá 2 frame,
+        // reset scheduler để không tích lũy lag mãi.
+        const int32_t lateness =
+            static_cast<int32_t>(
+                micros() - nextFrameTimeUs
+            );
+
+        if (
+            lateness >
+            static_cast<int32_t>(
+                FRAME_INTERVAL_US * 2
+            )
+        )
+        {
+            nextFrameTimeUs = micros();
+        }
+
+        // ---------------------------------------------
+        // LOG MỖI 24 FRAME
+        // ---------------------------------------------
+
+        if ((totalFrames % 24) == 0)
+        {
+            Serial.print("Frame: ");
+            Serial.print(totalFrames);
+
+            Serial.print(" | JPG: ");
+            Serial.print(frameSize);
+
+            Serial.print(" B | Read: ");
+            Serial.print(
+                readTimeUs / 1000.0f,
+                2
+            );
+
+            Serial.print(" ms | Decode+Draw: ");
+            Serial.print(
+                drawTimeUs / 1000.0f,
+                2
+            );
+
+            Serial.println(" ms");
+        }
+
+        // ---------------------------------------------
+        // FPS THỰC TẾ
+        // ---------------------------------------------
+
+        const uint32_t nowMs =
+            millis();
+
+        const uint32_t elapsedMs =
+            nowMs - fpsStartMs;
+
+        if (elapsedMs >= 1000)
+        {
+            const float actualFps =
+                static_cast<float>(fpsCounter) *
+                1000.0f /
+                static_cast<float>(elapsedMs);
+
+            Serial.print("ACTUAL FPS: ");
+            Serial.println(actualFps, 2);
+
+            fpsCounter = 0;
+
+            fpsStartMs = nowMs;
+        }
+    }
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup()
+{
+    Serial.begin(115200);
+
+    delay(1000);
+
+    Serial.println();
+    Serial.println("==============================");
+    Serial.println("ESP32-S3 FAST MJPEG PLAYER");
+    Serial.println("==============================");
+
+    // =================================================
+    // SPI
+    // =================================================
+
+    SPI.begin(
+        TFT_SCLK,
+        TFT_MISO,
+        TFT_MOSI,
+        TFT_CS
+    );
+
+    // =================================================
+    // TFT
+    // =================================================
+
+    Serial.println("Starting TFT...");
+
+    tft.init(
+        240,
+        320,
+        SPI_MODE0
+    );
+
+    // Landscape 320x240
+    tft.setRotation(1);
+
+    // Đã xác nhận đúng màu với panel của mày
+    tft.invertDisplay(false);
+
+    // Thử 80 MHz
+    tft.setSPISpeed(
+        80000000
+    );
+
+    delay(50);
+
+    tft.fillScreen(ST77XX_BLACK);
+
+    Serial.print("TFT width  = ");
+    Serial.println(tft.width());
+
+    Serial.print("TFT height = ");
+    Serial.println(tft.height());
+
+    Serial.println(
+        "SPI target = 80 MHz"
+    );
+
+    // =================================================
+    // LITTLEFS
+    // =================================================
+
+    Serial.println(
+        "Mounting LittleFS..."
+    );
+
+    if (!LittleFS.begin(false))
+    {
+        Serial.println(
+            "ERROR: LittleFS mount failed!"
+        );
+
+        showError(
+            "LittleFS failed"
+        );
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    Serial.println(
+        "LittleFS mounted OK"
+    );
+
+    // =================================================
+    // VIDEO
+    // =================================================
+
+    if (!LittleFS.exists(VIDEO_PATH))
+    {
+        Serial.println(
+            "ERROR: Video file not found!"
+        );
+
+        showError(
+            "Video not found"
+        );
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    File videoFile = LittleFS.open(
+        VIDEO_PATH,
+        "r"
+    );
+
+    if (!videoFile)
+    {
+        showError(
+            "Cannot open video"
+        );
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    Serial.print("Video size: ");
+    Serial.print(videoFile.size());
+    Serial.println(" bytes");
+
+    // =================================================
+    // QUÉT VÀ TẠO FRAME INDEX
+    // =================================================
+
+    if (!buildFrameIndex(videoFile))
+    {
+        videoFile.close();
+
+        showError(
+            "No JPEG frames"
+        );
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    videoFile.close();
+
+    // =================================================
+    // CẤP BUFFER ĐÚNG BẰNG FRAME LỚN NHẤT
+    // =================================================
+
+    jpegBuffer =
+        static_cast<uint8_t*>(
+            malloc(maxFrameSize + 32)
+        );
+
+    if (jpegBuffer == nullptr)
+    {
+        Serial.println(
+            "ERROR: JPEG buffer malloc failed!"
+        );
+
+        showError(
+            "JPEG buffer failed"
+        );
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    Serial.print(
+        "JPEG buffer allocated: "
+    );
+
+    Serial.print(
+        maxFrameSize + 32
+    );
+
+    Serial.println(" bytes");
+
+    Serial.println();
+    Serial.println("READY FOR 24 FPS TEST");
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+
+void loop()
+{
+    playVideo();
+}

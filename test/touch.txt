@@ -1,0 +1,1015 @@
+#include <Arduino.h>
+#include <SPI.h>
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include <XPT2046_Touchscreen.h>
+
+// =====================================================
+// ESP32-S3 + TFT ST7789 2.8" + XPT2046
+// =====================================================
+//
+// TFT:
+// CS        -> GPIO10
+// DC        -> GPIO8
+// RST       -> GPIO7
+// MOSI      -> GPIO11
+// SCK       -> GPIO12
+//
+// TOUCH:
+// T_CS      -> GPIO6
+// T_DO      -> GPIO13
+// T_DIN     -> GPIO11
+// T_CLK     -> GPIO12
+// T_IRQ     -> không nối
+//
+// VCC       -> 3.3V
+// LED       -> 3.3V
+// GND       -> GND
+// =====================================================
+
+
+// =====================================================
+// PIN
+// =====================================================
+
+#define TFT_CS       10
+#define TFT_DC        8
+#define TFT_RST       7
+
+#define SPI_MOSI     11
+#define SPI_SCLK     12
+#define SPI_MISO     13
+
+#define TOUCH_CS      6
+
+
+// =====================================================
+// OBJECTS
+// =====================================================
+
+Adafruit_ST7789 tft(
+    &SPI,
+    TFT_CS,
+    TFT_DC,
+    TFT_RST
+);
+
+XPT2046_Touchscreen touch(
+    TOUCH_CS
+);
+
+
+// =====================================================
+// SCREEN
+// =====================================================
+
+constexpr int16_t SCREEN_W = 320;
+constexpr int16_t SCREEN_H = 240;
+constexpr uint16_t COLOR_DARK_GREY = 0x4208;
+
+
+// =====================================================
+// TOUCH CALIBRATION CỐ ĐỊNH
+//
+// Lấy trực tiếp từ màn hình của mày:
+//
+// TL: X=585  Y=3570
+// TR: X=593  Y=419
+// BR: X=3540 Y=425
+// BL: X=3562 Y=3637
+//
+// Screen X dùng RAW Y
+// Screen Y dùng RAW X
+// =====================================================
+
+constexpr int32_t TOUCH_RAW_X_LEFT  = 3603;
+constexpr int32_t TOUCH_RAW_X_RIGHT = 422;
+
+constexpr int32_t TOUCH_RAW_Y_TOP    = 589;
+constexpr int32_t TOUCH_RAW_Y_BOTTOM = 3551;
+
+// Vì calibration trước đó thực hiện ở cách mép 20 pixel
+constexpr int16_t TOUCH_CAL_MARGIN = 20;
+
+// Áp lực chạm tối thiểu
+constexpr int16_t TOUCH_MIN_Z = 100;
+
+
+// =====================================================
+// GAME CONFIG
+// =====================================================
+
+constexpr uint8_t GRID_COLS = 5;
+constexpr uint8_t GRID_ROWS = 5;
+
+constexpr uint8_t CELL_COUNT =
+    GRID_COLS * GRID_ROWS;
+
+// Mục tiêu tồn tại tối đa 2 giây
+constexpr uint32_t TARGET_TIMEOUT_MS = 2000;
+
+// Đạt 30 điểm thì thắng
+constexpr uint8_t WIN_SCORE = 30;
+
+// Header phía trên
+constexpr int16_t HEADER_H = 30;
+
+// Grid bắt đầu từ Y = 30
+constexpr int16_t GRID_X = 0;
+constexpr int16_t GRID_Y = HEADER_H;
+
+constexpr int16_t GRID_W = 320;
+constexpr int16_t GRID_H = 210;
+
+// Kích thước từng ô
+constexpr int16_t CELL_W =
+    GRID_W / GRID_COLS;   // 64
+
+constexpr int16_t CELL_H =
+    GRID_H / GRID_ROWS;   // 42
+
+// Bán kính mục tiêu
+constexpr int16_t TARGET_RADIUS = 14;
+
+
+// =====================================================
+// COLORS
+// =====================================================
+
+uint16_t COLOR_TARGET;
+uint16_t COLOR_TARGET_INNER;
+
+
+// =====================================================
+// GAME STATE
+// =====================================================
+
+uint8_t score = 0;
+
+int8_t currentTargetCell = -1;
+int8_t previousTargetCell = -1;
+
+uint32_t targetShownAt = 0;
+
+bool gameRunning = false;
+
+
+// =====================================================
+// TOUCH STATE
+// =====================================================
+
+bool previousTouchState = false;
+
+
+// =====================================================
+// MAP CÓ HỖ TRỢ ĐẢO CHIỀU
+// =====================================================
+
+int32_t mapValue(
+    int32_t value,
+    int32_t inputMin,
+    int32_t inputMax,
+    int32_t outputMin,
+    int32_t outputMax
+)
+{
+    if (inputMin == inputMax)
+    {
+        return outputMin;
+    }
+
+    int64_t numerator =
+        static_cast<int64_t>(value - inputMin) *
+        static_cast<int64_t>(outputMax - outputMin);
+
+    int64_t denominator =
+        static_cast<int64_t>(inputMax - inputMin);
+
+    return outputMin +
+           static_cast<int32_t>(
+               numerator / denominator
+           );
+}
+
+
+// =====================================================
+// ĐỌC TOUCH -> TỌA ĐỘ MÀN HÌNH
+// =====================================================
+
+bool getTouchScreenPosition(
+    int16_t& screenX,
+    int16_t& screenY
+)
+{
+    if (!touch.touched())
+    {
+        return false;
+    }
+
+    TS_Point point = touch.getPoint();
+
+    if (point.z < TOUCH_MIN_Z)
+    {
+        return false;
+    }
+
+    // -------------------------------------------------
+    // Với màn hình của mày:
+    //
+    // Screen X lấy từ RAW Y
+    // Screen Y lấy từ RAW X
+    // -------------------------------------------------
+
+    int32_t mappedX = mapValue(
+        point.y,
+        TOUCH_RAW_X_LEFT,
+        TOUCH_RAW_X_RIGHT,
+        TOUCH_CAL_MARGIN,
+        SCREEN_W - 1 - TOUCH_CAL_MARGIN
+    );
+
+    int32_t mappedY = mapValue(
+        point.x,
+        TOUCH_RAW_Y_TOP,
+        TOUCH_RAW_Y_BOTTOM,
+        TOUCH_CAL_MARGIN,
+        SCREEN_H - 1 - TOUCH_CAL_MARGIN
+    );
+
+    screenX = constrain(
+        mappedX,
+        0,
+        SCREEN_W - 1
+    );
+
+    screenY = constrain(
+        mappedY,
+        0,
+        SCREEN_H - 1
+    );
+
+    return true;
+}
+
+
+// =====================================================
+// LẤY TỌA ĐỘ TÂM CỦA MỘT Ô
+// =====================================================
+
+void getCellCenter(
+    uint8_t cellIndex,
+    int16_t& centerX,
+    int16_t& centerY
+)
+{
+    uint8_t col =
+        cellIndex % GRID_COLS;
+
+    uint8_t row =
+        cellIndex / GRID_COLS;
+
+    centerX =
+        GRID_X +
+        col * CELL_W +
+        CELL_W / 2;
+
+    centerY =
+        GRID_Y +
+        row * CELL_H +
+        CELL_H / 2;
+}
+
+
+// =====================================================
+// KIỂM TRA TOUCH NẰM TRONG Ô NÀO
+// =====================================================
+
+int8_t getTouchedCell(
+    int16_t touchX,
+    int16_t touchY
+)
+{
+    if (
+        touchX < GRID_X ||
+        touchX >= GRID_X + GRID_W ||
+        touchY < GRID_Y ||
+        touchY >= GRID_Y + GRID_H
+    )
+    {
+        return -1;
+    }
+
+    int16_t localX =
+        touchX - GRID_X;
+
+    int16_t localY =
+        touchY - GRID_Y;
+
+    uint8_t col =
+        localX / CELL_W;
+
+    uint8_t row =
+        localY / CELL_H;
+
+    if (
+        col >= GRID_COLS ||
+        row >= GRID_ROWS
+    )
+    {
+        return -1;
+    }
+
+    return row * GRID_COLS + col;
+}
+
+
+// =====================================================
+// VẼ HEADER
+// =====================================================
+
+void drawHeader()
+{
+    tft.fillRect(
+        0,
+        0,
+        SCREEN_W,
+        HEADER_H,
+        ST77XX_BLACK
+    );
+
+    tft.drawFastHLine(
+        0,
+        HEADER_H - 1,
+        SCREEN_W,
+        ST77XX_WHITE
+    );
+
+    tft.setTextWrap(false);
+
+    tft.setTextSize(2);
+
+    tft.setTextColor(
+        ST77XX_CYAN,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(6, 7);
+    tft.print("WHACK!");
+
+    tft.setTextColor(
+        ST77XX_WHITE,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(175, 7);
+
+    tft.print("SCORE ");
+
+    if (score < 10)
+    {
+        tft.print("0");
+    }
+
+    tft.print(score);
+
+    tft.print("/30");
+}
+
+
+// =====================================================
+// VẼ LƯỚI 5x5
+// =====================================================
+
+void drawGrid()
+{
+    // Nền
+    tft.fillRect(
+        GRID_X,
+        GRID_Y,
+        GRID_W,
+        GRID_H,
+        ST77XX_BLACK
+    );
+
+    // Đường dọc
+    for (uint8_t col = 0;
+         col <= GRID_COLS;
+         col++)
+    {
+        int16_t x =
+            GRID_X +
+            col * CELL_W;
+
+        if (x >= SCREEN_W)
+        {
+            x = SCREEN_W - 1;
+        }
+
+        tft.drawFastVLine(
+            x,
+            GRID_Y,
+            GRID_H,
+            COLOR_DARK_GREY
+        );
+    }
+
+    // Đường ngang
+    for (uint8_t row = 0;
+         row <= GRID_ROWS;
+         row++)
+    {
+        int16_t y =
+            GRID_Y +
+            row * CELL_H;
+
+        if (y >= SCREEN_H)
+        {
+            y = SCREEN_H - 1;
+        }
+
+        tft.drawFastHLine(
+            GRID_X,
+            y,
+            GRID_W,
+            COLOR_DARK_GREY
+        );
+    }
+}
+
+
+// =====================================================
+// VẼ MỤC TIÊU
+//
+// Tạo kiểu mặt "chuột" đơn giản.
+// =====================================================
+
+void drawTarget(uint8_t cellIndex)
+{
+    int16_t x = 0;
+    int16_t y = 0;
+
+    getCellCenter(
+        cellIndex,
+        x,
+        y
+    );
+
+    // Viền ngoài trắng
+    tft.fillCircle(
+        x,
+        y,
+        TARGET_RADIUS + 2,
+        ST77XX_WHITE
+    );
+
+    // Mặt
+    tft.fillCircle(
+        x,
+        y,
+        TARGET_RADIUS,
+        COLOR_TARGET
+    );
+
+    // Hai tai
+    tft.fillCircle(
+        x - 9,
+        y - 10,
+        5,
+        COLOR_TARGET
+    );
+
+    tft.fillCircle(
+        x + 9,
+        y - 10,
+        5,
+        COLOR_TARGET
+    );
+
+    // Hai mắt
+    tft.fillCircle(
+        x - 5,
+        y - 3,
+        2,
+        ST77XX_BLACK
+    );
+
+    tft.fillCircle(
+        x + 5,
+        y - 3,
+        2,
+        ST77XX_BLACK
+    );
+
+    // Mũi
+    tft.fillCircle(
+        x,
+        y + 4,
+        2,
+        COLOR_TARGET_INNER
+    );
+}
+
+
+// =====================================================
+// XÓA MỤC TIÊU
+//
+// Chỉ xóa vùng giữa ô, không đụng đường grid.
+// =====================================================
+
+void eraseTarget(uint8_t cellIndex)
+{
+    int16_t x = 0;
+    int16_t y = 0;
+
+    getCellCenter(
+        cellIndex,
+        x,
+        y
+    );
+
+    tft.fillCircle(
+        x,
+        y,
+        TARGET_RADIUS + 5,
+        ST77XX_BLACK
+    );
+}
+
+
+// =====================================================
+// CHỌN Ô MỚI
+//
+// Không lặp lại ngay đúng ô cũ.
+// =====================================================
+
+uint8_t chooseRandomTargetCell()
+{
+    uint8_t newCell;
+
+    do
+    {
+        newCell = random(
+            0,
+            CELL_COUNT
+        );
+    }
+    while (
+        CELL_COUNT > 1 &&
+        newCell == previousTargetCell
+    );
+
+    return newCell;
+}
+
+
+// =====================================================
+// HIỆN MỤC TIÊU MỚI
+// =====================================================
+
+void showNewTarget()
+{
+    previousTargetCell =
+        currentTargetCell;
+
+    currentTargetCell =
+        chooseRandomTargetCell();
+
+    drawTarget(
+        currentTargetCell
+    );
+
+    targetShownAt = millis();
+
+    Serial.print("NEW TARGET: ");
+    Serial.println(currentTargetCell);
+}
+
+
+// =====================================================
+// ĐỔI MỤC TIÊU DO HẾT 2 GIÂY
+// =====================================================
+
+void targetTimeout()
+{
+    if (currentTargetCell < 0)
+    {
+        return;
+    }
+
+    Serial.print("MISS TARGET: ");
+    Serial.println(currentTargetCell);
+
+    eraseTarget(
+        currentTargetCell
+    );
+
+    previousTargetCell =
+        currentTargetCell;
+
+    currentTargetCell = -1;
+
+    showNewTarget();
+}
+
+
+// =====================================================
+// XỬ LÝ BẤM TRÚNG
+// =====================================================
+
+void hitTarget()
+{
+    if (currentTargetCell < 0)
+    {
+        return;
+    }
+
+    // Xóa mục tiêu hiện tại
+    eraseTarget(
+        currentTargetCell
+    );
+
+    // Tăng điểm
+    score++;
+
+    Serial.print("HIT! SCORE = ");
+    Serial.println(score);
+
+    // Cập nhật header
+    drawHeader();
+
+    previousTargetCell =
+        currentTargetCell;
+
+    currentTargetCell = -1;
+
+    // Đạt 30 điểm
+    if (score >= WIN_SCORE)
+    {
+        gameRunning = false;
+
+        return;
+    }
+
+    // Bấm trúng -> mục tiêu mới ngay lập tức
+    showNewTarget();
+}
+
+
+// =====================================================
+// XỬ LÝ TOUCH
+// =====================================================
+
+void handleTouch()
+{
+    int16_t touchX = 0;
+    int16_t touchY = 0;
+
+    bool currentTouchState =
+        getTouchScreenPosition(
+            touchX,
+            touchY
+        );
+
+    // Chỉ nhận lúc vừa bắt đầu chạm
+    if (
+        currentTouchState &&
+        !previousTouchState
+    )
+    {
+        Serial.print("Touch X=");
+        Serial.print(touchX);
+
+        Serial.print(" Y=");
+        Serial.println(touchY);
+
+        int8_t touchedCell =
+            getTouchedCell(
+                touchX,
+                touchY
+            );
+
+        Serial.print("Touched cell: ");
+        Serial.println(touchedCell);
+
+        // Chỉ ghi điểm nếu đúng ô mục tiêu
+        if (
+            gameRunning &&
+            touchedCell >= 0 &&
+            touchedCell ==
+                currentTargetCell
+        )
+        {
+            hitTarget();
+        }
+    }
+
+    previousTouchState =
+        currentTouchState;
+}
+
+
+// =====================================================
+// CẬP NHẬT TIMER MỤC TIÊU
+// =====================================================
+
+void updateTargetTimer()
+{
+    if (!gameRunning)
+    {
+        return;
+    }
+
+    if (currentTargetCell < 0)
+    {
+        return;
+    }
+
+    uint32_t now = millis();
+
+    if (
+        now - targetShownAt >=
+        TARGET_TIMEOUT_MS
+    )
+    {
+        targetTimeout();
+    }
+}
+
+
+// =====================================================
+// COUNTDOWN
+// =====================================================
+
+void showCountdown()
+{
+    for (int number = 3;
+         number >= 1;
+         number--)
+    {
+        tft.fillScreen(
+            ST77XX_BLACK
+        );
+
+        tft.setTextSize(8);
+
+        tft.setTextColor(
+            ST77XX_CYAN,
+            ST77XX_BLACK
+        );
+
+        tft.setCursor(
+            135,
+            80
+        );
+
+        tft.print(number);
+
+        delay(700);
+    }
+}
+
+
+// =====================================================
+// WIN SCREEN
+// =====================================================
+
+void showWinScreen()
+{
+    tft.fillScreen(
+        ST77XX_BLACK
+    );
+
+    tft.setTextWrap(false);
+
+    // WIN
+    tft.setTextColor(
+        ST77XX_YELLOW,
+        ST77XX_BLACK
+    );
+
+    tft.setTextSize(5);
+
+    tft.setCursor(
+        85,
+        45
+    );
+
+    tft.print("WIN!");
+
+    // Điểm
+    tft.setTextSize(3);
+
+    tft.setTextColor(
+        ST77XX_GREEN,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(
+        55,
+        120
+    );
+
+    tft.print("SCORE: 30");
+
+    // Reset message
+    tft.setTextSize(2);
+
+    tft.setTextColor(
+        ST77XX_WHITE,
+        ST77XX_BLACK
+    );
+
+    tft.setCursor(
+        55,
+        185
+    );
+
+    tft.print("RESETTING...");
+
+    delay(3000);
+}
+
+
+// =====================================================
+// BẮT ĐẦU GAME MỚI
+// =====================================================
+
+void startNewGame()
+{
+    score = 0;
+
+    currentTargetCell = -1;
+    previousTargetCell = -1;
+
+    previousTouchState = false;
+
+    gameRunning = true;
+
+    showCountdown();
+
+    tft.fillScreen(
+        ST77XX_BLACK
+    );
+
+    drawHeader();
+    drawGrid();
+
+    showNewTarget();
+
+    Serial.println();
+    Serial.println("==============================");
+    Serial.println("NEW GAME STARTED");
+    Serial.println("==============================");
+}
+
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup()
+{
+    Serial.begin(115200);
+
+    delay(500);
+
+    Serial.println();
+    Serial.println("==============================");
+    Serial.println("ESP32-S3 WHACK-A-MOLE GAME");
+    Serial.println("==============================");
+
+    // -------------------------------------------------
+    // CS mặc định HIGH
+    // -------------------------------------------------
+
+    pinMode(
+        TFT_CS,
+        OUTPUT
+    );
+
+    pinMode(
+        TOUCH_CS,
+        OUTPUT
+    );
+
+    digitalWrite(
+        TFT_CS,
+        HIGH
+    );
+
+    digitalWrite(
+        TOUCH_CS,
+        HIGH
+    );
+
+
+    // -------------------------------------------------
+    // SPI
+    // -------------------------------------------------
+
+    SPI.begin(
+        SPI_SCLK,
+        SPI_MISO,
+        SPI_MOSI,
+        TFT_CS
+    );
+
+
+    // -------------------------------------------------
+    // TFT
+    // -------------------------------------------------
+
+    tft.init(
+        240,
+        320,
+        SPI_MODE0
+    );
+
+    // Landscape đúng chiều mày đang dùng
+    tft.setRotation(1);
+
+    // Đã xác nhận đúng màu với panel của mày
+    tft.invertDisplay(false);
+
+
+    // -------------------------------------------------
+    // TOUCH
+    // -------------------------------------------------
+
+    touch.begin(SPI);
+
+    // Giữ nguyên rotation 0,
+    // mapping đã dùng calibration cố định phía trên.
+    touch.setRotation(0);
+
+
+    // -------------------------------------------------
+    // CUSTOM COLORS
+    // -------------------------------------------------
+
+    COLOR_TARGET =
+        tft.color565(
+            210,
+            120,
+            40
+        );
+
+    COLOR_TARGET_INNER =
+        tft.color565(
+            255,
+            180,
+            100
+        );
+
+
+    // -------------------------------------------------
+    // RANDOM
+    // -------------------------------------------------
+
+    randomSeed(
+        micros()
+    );
+
+
+    Serial.println(
+        "TFT initialized"
+    );
+
+    Serial.println(
+        "Touch calibration loaded from fixed values"
+    );
+
+
+    // -------------------------------------------------
+    // START GAME
+    // -------------------------------------------------
+
+    startNewGame();
+}
+
+
+// =====================================================
+// LOOP
+// =====================================================
+
+void loop()
+{
+    handleTouch();
+
+    updateTargetTimer();
+
+    // Đạt 30 điểm
+    if (
+        !gameRunning &&
+        score >= WIN_SCORE
+    )
+    {
+        showWinScreen();
+
+        // Reset về 0 và chơi lại
+        startNewGame();
+    }
+
+    delay(3);
+}
