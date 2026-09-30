@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <SPI.h>
+#include <math.h>
+#include <string.h>
 
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
@@ -46,17 +48,11 @@ namespace
     constexpr uint32_t DISPLAY_UPDATE_INTERVAL_MS = 100;
 
     // ========================================================
-    // BỐ CỤC 4 Ô MÀN HÌNH CHÍNH
+    // BỐ CỤC MÀN HÌNH CHÍNH
     // ========================================================
     constexpr int16_t HEADER_H = 34;
     constexpr int16_t STATUS_Y = 35;
     constexpr int16_t STATUS_H = 29;
-    constexpr int16_t CARD_W = 148;
-    constexpr int16_t CARD_H = 78;
-    constexpr int16_t LEFT_X  = 8;
-    constexpr int16_t RIGHT_X = 164;
-    constexpr int16_t TOP_Y    = 68;
-    constexpr int16_t BOTTOM_Y = 155;
 
     // ========================================================
     // 🔥 UI STATE MACHINE & NÚT BẤM (BUTTONS)
@@ -69,7 +65,7 @@ namespace
     };
     UiState currentUiState = UiState::MAIN_SCREEN;
 
-    bool forceRedrawMain = false; 
+    bool forceRedrawMain = true; 
     float originalRollOffset = 0.0f;
     float originalPitchOffset = 0.0f;
 
@@ -81,8 +77,8 @@ namespace
     };
 
     // Vùng chạm nút [ TRIM ] ở màn hình chính
-    ButtonRect btnTrimMain = {210, 2, 45, 30}; 
-    ButtonRect btnViewMain = {58, 2, 44, 30};
+    ButtonRect btnTrimMain = {266, 2, 50, 30}; 
+    ButtonRect btnViewMain = {212, 2, 50, 30};
     ButtonRect btnBackYaw  = {260, 2, 55, 30};
 
     // Các nút trên màn hình TRIM
@@ -260,67 +256,13 @@ namespace
     // ========================================================
     void drawLinkIndicator(bool linkActive, uint8_t qualityPercent, uint8_t signalBars)
     {
-        // 🔥 GIẢM CHIỀU RỘNG XÓA TỪ 108 XUỐNG 104 ĐỂ KHÔNG CHẠM VÀO NÚT MENU
-        tft.fillRect(105, 1, 104, 31, ST77XX_BLACK); 
-        tft.fillRect(258, 1, 62, 31, ST77XX_BLACK);  // Vùng vạch sóng giữ nguyên
-
-        tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-        tft.setTextSize(2);
-        tft.setCursor(110, 8);
-
-        if (!linkActive)
-        {
-            tft.print("LOST");
-        }
-        else
-        {
-            char linkText[16];
-            snprintf(linkText, sizeof(linkText), "LINK %3u%%", qualityPercent);
-            tft.print(linkText);
-        }
-
-        constexpr int16_t BAR_START_X = 262;
-        constexpr int16_t BAR_BOTTOM_Y = 27;
-        constexpr int16_t BAR_W = 10;
-        constexpr int16_t BAR_GAP = 3;
-        const int16_t barHeights[4] = { 6, 10, 14, 18 };
-
-        for (uint8_t i = 0; i < 4; i++)
-        {
-            const int16_t x = BAR_START_X + i * (BAR_W + BAR_GAP);
-            const int16_t height = barHeights[i];
-            const int16_t y = BAR_BOTTOM_Y - height;
-
-            if (linkActive && i < signalBars)
-                tft.fillRect(x, y, BAR_W, height, ST77XX_WHITE);
-            else
-                tft.drawRect(x, y, BAR_W, height, ST77XX_WHITE);
-        }
-    }
-
-    void drawCardFrame(int16_t x, int16_t y, const char* title, const char* unit)
-    {
-        tft.drawRoundRect(x, y, CARD_W, CARD_H, 7, ST77XX_WHITE);
-        tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-        drawCenteredText(title, x, y + 8, CARD_W, 2);
-        drawCenteredText(unit, x, y + 64, CARD_W, 1);
-    }
-
-    void clearCardValue(int16_t x, int16_t y)
-    {
-        tft.fillRect(x + 5, y + 25, CARD_W - 10, 34, ST77XX_BLACK);
-    }
-
-    void drawCardValueSized(int16_t x, int16_t y, const char* value, uint8_t textSize)
-    {
-        clearCardValue(x, y);
-        tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-        drawCenteredText(value, x, y + 32, CARD_W, textSize);
-    }
-
-    void drawCardValue(int16_t x, int16_t y, const char* value)
-    {
-        drawCardValueSized(x, y, value, 3);
+        (void)signalBars;
+        tft.fillRect(88, 1, 120, 31, ST77XX_BLACK);
+        tft.setTextColor(linkActive ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
+        char text[16];
+        if (linkActive) snprintf(text, sizeof(text), "LINK %u%%", qualityPercent);
+        else snprintf(text, sizeof(text), "LOST");
+        drawCenteredText(text, 88, 5, 120, 1);
     }
 
     void drawBatteryStatus(uint8_t percent, float voltage)
@@ -366,25 +308,17 @@ namespace
 
     void drawDronePower(bool valid, float voltage, float current)
     {
-        tft.fillRect(0, 1, 55, 31, ST77XX_BLACK);
-        tft.setTextSize(1);
-        if (!valid)
-        {
-            tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
-            tft.setCursor(5, 12);
-            tft.print("NO TELEMETRY");
-            return;
-        }
+        tft.fillRect(0, 1, 86, 31, ST77XX_BLACK);
         char text[20];
+        tft.setTextSize(1);
         tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
-        snprintf(text, sizeof(text), "D %.2fV", voltage);
-        tft.setCursor(5, 4);
-        tft.print(text);
-
+        if (valid) snprintf(text, sizeof(text), "D %.2fV", voltage);
+        else snprintf(text, sizeof(text), "D -- V");
+        tft.setCursor(5, 4); tft.print(text);
         tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
-        snprintf(text, sizeof(text), "I %.1fA", current);
-        tft.setCursor(5, 18);
-        tft.print(text);
+        if (valid) snprintf(text, sizeof(text), "I %.1fA", current);
+        else snprintf(text, sizeof(text), "I -- A");
+        tft.setCursor(5, 18); tft.print(text);
     }
     void drawYawScreen(const ControllerState& state)
     {
@@ -534,6 +468,7 @@ namespace
         // ----------------------------
         // YAW
         // ----------------------------
+        if (!state.radio.telemetryValid) tft.fillCircle(CX, CY, R, ST77XX_BLACK);
         char yawText[24];
 
         if (state.radio.telemetryValid)
@@ -599,233 +534,80 @@ namespace
         );
     }
     void updateYawScreen(const ControllerState& state)
-{
-    constexpr int16_t CX = 160;
-    constexpr int16_t CY = 125;
-    constexpr int16_t R  = 55;
-
-    // Xóa riêng vùng mũi tên cũ
-    tft.fillCircle(
-        CX,
-        CY,
-        R - 1,
-        ST77XX_BLACK
-    );
-
-    // Vẽ lại vòng ngoài
-    tft.drawCircle(
-        CX,
-        CY,
-        R,
-        ST77XX_WHITE
-    );
-
-    // Yaw + = CCW nên phải đảo dấu khi chuyển sang
-    // hệ tọa độ màn hình.
-    const float yawRad =
-        -state.radio.droneYawDeg *
-        0.01745329252f;
-
-    const int16_t tipX =
-        CX + static_cast<int16_t>(
-            lroundf(sinf(yawRad) * R)
-        );
-
-    const int16_t tipY =
-        CY - static_cast<int16_t>(
-            lroundf(cosf(yawRad) * R)
-        );
-
-    tft.drawLine(
-        CX,
-        CY,
-        tipX,
-        tipY,
-        ST77XX_GREEN
-    );
-
-    constexpr float ARROW_ANGLE = 0.45f;
-    constexpr float ARROW_LENGTH = 15.0f;
-
-    const float leftAngle =
-        yawRad + ARROW_ANGLE;
-
-    const float rightAngle =
-        yawRad - ARROW_ANGLE;
-
-    const int16_t leftX =
-        tipX - static_cast<int16_t>(
-            lroundf(
-                sinf(leftAngle) *
-                ARROW_LENGTH
-            )
-        );
-
-    const int16_t leftY =
-        tipY + static_cast<int16_t>(
-            lroundf(
-                cosf(leftAngle) *
-                ARROW_LENGTH
-            )
-        );
-
-    const int16_t rightX =
-        tipX - static_cast<int16_t>(
-            lroundf(
-                sinf(rightAngle) *
-                ARROW_LENGTH
-            )
-        );
-
-    const int16_t rightY =
-        tipY + static_cast<int16_t>(
-            lroundf(
-                cosf(rightAngle) *
-                ARROW_LENGTH
-            )
-        );
-
-    tft.drawLine(
-        tipX,
-        tipY,
-        leftX,
-        leftY,
-        ST77XX_GREEN
-    );
-
-    tft.drawLine(
-        tipX,
-        tipY,
-        rightX,
-        rightY,
-        ST77XX_GREEN
-    );
-
-    // ----------------------------
-    // YAW text
-    // ----------------------------
-
-    tft.fillRect(
-        90,
-        180,
-        140,
-        25,
-        ST77XX_BLACK
-    );
-
-    char yawText[24];
-
-    if (state.radio.telemetryValid)
     {
-        snprintf(
-            yawText,
-            sizeof(yawText),
-            "YAW %+.1f deg",
-            state.radio.droneYawDeg
-        );
-    }
-    else
-    {
-        snprintf(
-            yawText,
-            sizeof(yawText),
-            "YAW --"
-        );
+        // Repaint only the heading body; header power must remain live too.
+        // drawYawScreen uses a full redraw only when entering this page.
+        constexpr int16_t CX = 160, CY = 125, R = 55;
+        tft.fillRect(100, 65, 121, 116, ST77XX_BLACK);
+        tft.drawCircle(CX, CY, R, ST77XX_WHITE);
+        if (state.radio.telemetryValid)
+        {
+            const float a = -state.radio.droneYawDeg * 0.01745329252f;
+            const int16_t x = CX + lroundf(sinf(a) * R);
+            const int16_t y = CY - lroundf(cosf(a) * R);
+            tft.drawLine(CX, CY, x, y, ST77XX_GREEN);
+            tft.drawLine(x, y, x - lroundf(sinf(a + 0.45f) * 15),
+                         y + lroundf(cosf(a + 0.45f) * 15), ST77XX_GREEN);
+            tft.drawLine(x, y, x - lroundf(sinf(a - 0.45f) * 15),
+                         y + lroundf(cosf(a - 0.45f) * 15), ST77XX_GREEN);
+        }
+        tft.fillRect(0, 182, SCREEN_W, 23, ST77XX_BLACK);
+        tft.fillRect(0, 208, SCREEN_W, 25, ST77XX_BLACK);
+        char text[32];
+        tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+        if (state.radio.telemetryValid) snprintf(text, sizeof(text), "YAW %+.1f deg", state.radio.droneYawDeg);
+        else snprintf(text, sizeof(text), "YAW --");
+        drawCenteredText(text, 0, 185, SCREEN_W, 2);
+        if (state.radio.telemetryValid) snprintf(text, sizeof(text), "ALT %.0f cm", state.radio.droneAltitudeEstimateCm);
+        else snprintf(text, sizeof(text), "ALT --");
+        drawCenteredText(text, 0, 212, SCREEN_W, 2);
+        drawDronePower(state.radio.telemetryValid, state.radio.droneBatteryMillivolts / 1000.0f,
+                       state.radio.droneCurrentMilliamps / 1000.0f);
     }
 
-    tft.setTextColor(
-        ST77XX_WHITE,
-        ST77XX_BLACK
-    );
+    struct FlightCard { int16_t x, y, w; const char* label; const char* unit; uint16_t color; };
+    const FlightCard flightCards[] = {
+        {6, 68, 202, "ALTITUDE", "cm", ST77XX_WHITE},
+        {6, 125, 202, "VZ - LEN / XUONG", "cm/s", ST77XX_CYAN},
+        {6, 182, 202, "VXY - BAY NGANG", "cm/s", ST77XX_GREEN},
+        {214, 68, 100, "YAW RATE", "deg/s", ST77XX_WHITE},
+        {214, 125, 100, "PITCH", "deg", ST77XX_WHITE},
+        {214, 182, 100, "ROLL", "deg", ST77XX_WHITE}
+    };
+    char lastCardText[6][24] = {};
 
-    drawCenteredText(
-        yawText,
-        0,
-        185,
-        SCREEN_W,
-        2
-    );
-
-    // ----------------------------
-    // ALT text
-    // ----------------------------
-
-    tft.fillRect(
-        90,
-        208,
-        140,
-        25,
-        ST77XX_BLACK
-    );
-
-    char altText[24];
-
-    if (state.radio.telemetryValid)
+    void drawFlightValue(uint8_t index, const char* value)
     {
-        snprintf(
-            altText,
-            sizeof(altText),
-            "ALT %.0f cm",
-            state.radio.droneAltitudeEstimateCm
-        );
+        if (strcmp(lastCardText[index], value) == 0) return;
+        snprintf(lastCardText[index], sizeof(lastCardText[index]), "%s", value);
+        const FlightCard& c = flightCards[index];
+        tft.fillRect(c.x + 2, c.y + 17, c.w - 4, 26, ST77XX_BLACK);
+        tft.setTextColor(c.color, ST77XX_BLACK);
+        uint8_t size = index < 3 ? 3 : 2;
+        while (size > 1 && strlen(value) * 6 * size > static_cast<unsigned>(c.w - 8)) --size;
+        drawCenteredText(value, c.x, c.y + 18, c.w, size);
     }
-    else
-    {
-        snprintf(
-            altText,
-            sizeof(altText),
-            "ALT --"
-        );
-    }
-
-    drawCenteredText(
-        altText,
-        0,
-        212,
-        SCREEN_W,
-        2
-    );
-}
 
     void drawStaticLayout()
     {
         tft.fillScreen(ST77XX_BLACK);
         tft.setTextWrap(false);
-
-        drawDronePower(false, 0.0f, 0.0f);
-        drawLinkIndicator(false, 0, 0);
-
-        // VIEW nằm cạnh vùng pin/dòng drone
-        drawButton(
-            btnViewMain,
-            "VIEW",
-            ST77XX_BLUE,
-            ST77XX_WHITE,
-            1
-        );
-
-        // MENU giữ nguyên
-        drawButton(
-            btnTrimMain,
-            "MENU",
-            ST77XX_BLUE,
-            ST77XX_WHITE,
-            1
-        );
-
+        memset(lastCardText, 0, sizeof(lastCardText));
+        drawButton(btnViewMain, "VIEW", ST77XX_BLUE, ST77XX_WHITE, 1);
+        drawButton(btnTrimMain, "MENU", ST77XX_BLUE, ST77XX_WHITE, 1);
         tft.drawFastHLine(0, HEADER_H - 1, SCREEN_W, ST77XX_WHITE);
         tft.drawFastHLine(0, STATUS_Y + STATUS_H - 1, SCREEN_W, ST77XX_WHITE);
         tft.drawFastVLine(108, STATUS_Y, STATUS_H, ST77XX_WHITE);
         tft.drawFastVLine(198, STATUS_Y, STATUS_H, ST77XX_WHITE);
-
-        drawBatteryStatus(0, 0.0f);
-        drawArmStatus(false);
-        drawModeStatus(FlightMode::AltitudeHold);
-
-        drawCardFrame(LEFT_X, TOP_Y, "ALTITUDE", "cm");
-        drawCardFrame(RIGHT_X, TOP_Y, "YAW RATE", "deg/s");
-        drawCardFrame(LEFT_X, BOTTOM_Y, "PITCH", "degree");
-        drawCardFrame(RIGHT_X, BOTTOM_Y, "ROLL", "degree");
+        for (uint8_t i = 0; i < 6; ++i)
+        {
+            const FlightCard& c = flightCards[i];
+            tft.drawRect(c.x, c.y, c.w, 54, ST77XX_WHITE);
+            tft.setTextColor(c.color, ST77XX_BLACK);
+            drawCenteredText(c.label, c.x, c.y + 5, c.w, 1);
+            drawCenteredText(c.unit, c.x, c.y + 44, c.w, 1);
+            drawFlightValue(i, "--");
+        }
     }
 }
 
@@ -852,209 +634,101 @@ void DisplayUI::begin()
 
     drawStaticLayout();
 
-    drawCardValue(LEFT_X, TOP_Y, "--");
-    drawCardValue(RIGHT_X, TOP_Y, "+0.0");
-    drawCardValue(LEFT_X, BOTTOM_Y, "+0.00");
-    drawCardValue(RIGHT_X, BOTTOM_Y, "+0.00");
+
 }
 
 
 // ============================================================
 // CẬP NHẬT GIAO DIỆN & XỬ LÝ TOUCH
 // ============================================================
-void DisplayUI::update(ControllerState& state) // ĐÃ BỎ CONST!
+void DisplayUI::update(ControllerState& state)
 {
     static uint32_t lastUpdateTime = 0;
-    static bool lastTelemetryValid = false;
-    static uint16_t lastDroneBatteryMv = 65535;
-    static uint16_t lastDroneCurrentMa = 65535;
-    static bool lastAltitudeTelemetryValid = false;
-    static int16_t lastAltitudeEstimateCm = INT16_MIN;
-    static int16_t lastYawRateDps10 = INT16_MIN;
-    static int16_t lastPitchAngleCd = INT16_MIN;
-    static int16_t lastRollAngleCd = INT16_MIN;
-    static bool linkWasDrawn = false;
-    static bool lastLinkActive = false;
-    static uint8_t lastLinkQuality = 255;
-    static uint8_t lastSignalBars = 255;
-    static uint8_t lastBatteryPercent = 255;
-    static int16_t lastBatteryCentivolts = INT16_MIN;
-    static bool inputStatusWasDrawn = false;
-    static bool lastArmEnabled = false;
-    static FlightMode lastFlightMode = FlightMode::AltitudeHold;
-
+    static bool wasTouched = false;
+    static RadioState lastRadio;
+    static ControllerInputState lastInputs;
+    int16_t tx = 0, ty = 0;
+    const bool touched = getTouchScreenPosition(tx, ty);
+    const bool pressed = touched && !wasTouched;
+    wasTouched = touched;
     const uint32_t now = millis();
 
-    // ========================================================
-    // 🔥 1. ĐỌC VÀ XỬ LÝ SỰ KIỆN CHẠM CẢM ỨNG TRƯỚC TIÊN
-    // ========================================================
-    int16_t touchX, touchY;
-    bool isTouched = getTouchScreenPosition(touchX, touchY);
-    static bool wasTouched = false;
-    bool justTouched = (isTouched && !wasTouched);
-    wasTouched = isTouched;
-
-    // 🔥 2. ĐIỀU HƯỚNG MÀN HÌNH (STATE MACHINE)
-    if (currentUiState == UiState::MAIN_SCREEN)
+    if (currentUiState == UiState::TRIM_SCREEN)
     {
-        // Khi vừa bấm từ Trim trở về, phải ép vẽ lại toàn bộ màn hình chính
-        if (forceRedrawMain) 
-        {
-            drawStaticLayout();
-            
-            // Ép các biến lưu vết về trạng thái sai để vòng if bên dưới bắt buộc phải vẽ lại
-            lastTelemetryValid = !state.radio.telemetryValid; 
-            lastAltitudeEstimateCm = INT16_MIN;
-            lastYawRateDps10 = INT16_MIN;
-            lastPitchAngleCd = INT16_MIN;
-            lastRollAngleCd = INT16_MIN;
-            linkWasDrawn = false;
-            lastBatteryPercent = 255;
-            inputStatusWasDrawn = false;
-            lastArmEnabled = !state.inputs.armEnabled;
-
-            forceRedrawMain = false;
-        }
-
-        // Bắt sự kiện bấm nút [ TRIM ]
-        if (justTouched && btnTrimMain.contains(touchX, touchY)) 
-        {
-            currentUiState = UiState::TRIM_SCREEN;
-            originalRollOffset = state.imuTuning.rollMountOffsetDeg;
-            originalPitchOffset = state.imuTuning.pitchMountOffsetDeg;
-            drawTrimMenu(state); // Sang màn hình Trim
-            return; // Dừng cập nhật 4 ô Telemetry
-        }
-        if (justTouched && btnViewMain.contains(touchX, touchY))
-        {
-            currentUiState = UiState::YAW_SCREEN;
-            drawYawScreen(state);
-            return;
-        }
+        handleTrimMenuTouch(state, pressed, tx, ty);
+        return;
     }
-    else if (currentUiState == UiState::YAW_SCREEN)
+    if (currentUiState == UiState::YAW_SCREEN)
     {
-        if (
-            justTouched &&
-            btnBackYaw.contains(touchX, touchY)
-        )
+        if (pressed && btnBackYaw.contains(tx, ty))
         {
             currentUiState = UiState::MAIN_SCREEN;
             forceRedrawMain = true;
             return;
         }
-
-        // Cập nhật liên tục nhưng không vẽ lại toàn bộ màn hình.
-        static uint32_t lastYawUpdateMs = 0;
-
-        if (
-            static_cast<uint32_t>(
-                now - lastYawUpdateMs
-            ) >= 50
-        )
+        if (now - lastUpdateTime >= 50)
         {
-            lastYawUpdateMs = now;
+            lastUpdateTime = now;
             updateYawScreen(state);
         }
-
         return;
     }
-    else if (currentUiState == UiState::TRIM_SCREEN)
+    if (pressed && btnTrimMain.contains(tx, ty))
     {
-        // Xử lý các nút bấm trên màn hình Trim
-        handleTrimMenuTouch(state, justTouched, touchX, touchY);
-        return; // Khóa không cho chạy code Update bên dưới khi đang ở menu
+        originalRollOffset = state.imuTuning.rollMountOffsetDeg;
+        originalPitchOffset = state.imuTuning.pitchMountOffsetDeg;
+        currentUiState = UiState::TRIM_SCREEN;
+        drawTrimMenu(state);
+        return;
     }
-
-
-    // ========================================================
-    // 3. CODE CŨ GIỮ NGUYÊN (CHỈ CHẠY KHI Ở MÀN HÌNH CHÍNH)
-    // ========================================================
-    if (now - lastUpdateTime < DISPLAY_UPDATE_INTERVAL_MS) return;
+    if (pressed && btnViewMain.contains(tx, ty))
+    {
+        currentUiState = UiState::YAW_SCREEN;
+        drawYawScreen(state);
+        return;
+    }
+    const bool redraw = forceRedrawMain;
+    if (!redraw && now - lastUpdateTime < DISPLAY_UPDATE_INTERVAL_MS) return;
     lastUpdateTime = now;
-
-    const int16_t altitudeEstimateCm = static_cast<int16_t>(constrain(lroundf(state.radio.droneAltitudeEstimateCm), -32768L, 32767L));
-
-    char textBuffer[16];
-
-    if (state.radio.telemetryValid != lastAltitudeTelemetryValid || altitudeEstimateCm != lastAltitudeEstimateCm)
+    if (redraw) { drawStaticLayout(); forceRedrawMain = false; }
+    const RadioState& r = state.radio;
+    if (redraw || r.telemetryValid != lastRadio.telemetryValid ||
+        r.droneBatteryMillivolts != lastRadio.droneBatteryMillivolts ||
+        r.droneCurrentMilliamps != lastRadio.droneCurrentMilliamps)
+        drawDronePower(r.telemetryValid, r.droneBatteryMillivolts / 1000.0f, r.droneCurrentMilliamps / 1000.0f);
+    if (redraw || r.linkActive != lastRadio.linkActive ||
+        r.linkQualityPercent != lastRadio.linkQualityPercent ||
+        r.telemetryValid != lastRadio.telemetryValid || r.tuneTelemetryValid != lastRadio.tuneTelemetryValid)
     {
-        lastAltitudeTelemetryValid = state.radio.telemetryValid;
-        lastAltitudeEstimateCm = altitudeEstimateCm;
-        if (!state.radio.telemetryValid) snprintf(textBuffer, sizeof(textBuffer), "--");
-        else snprintf(textBuffer, sizeof(textBuffer), "%d", altitudeEstimateCm);
-        drawCardValue(LEFT_X, TOP_Y, textBuffer);
+        drawLinkIndicator(r.linkActive, r.linkQualityPercent, r.signalBars);
+        tft.setTextColor(r.telemetryValid && r.tuneTelemetryValid ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
+        const char* status = !r.telemetryValid ? "NO DATA" : (!r.tuneTelemetryValid ? "NO VXY" : "DATA OK");
+        drawCenteredText(status, 88, 20, 120, 1);
     }
-
-    if (state.command.yawRateDps10 != lastYawRateDps10)
-    {
-        lastYawRateDps10 = state.command.yawRateDps10;
-        const float yawRateDps = state.command.yawRateDps10 / 10.0f;
-        snprintf(textBuffer, sizeof(textBuffer), "%+.1f", yawRateDps);
-        drawCardValue(RIGHT_X, TOP_Y, textBuffer);
-    }
-
-    if (state.command.pitchAngleCd != lastPitchAngleCd)
-    {
-        lastPitchAngleCd = state.command.pitchAngleCd;
-        const float pitchDeg = state.command.pitchAngleCd / 100.0f;
-        snprintf(textBuffer, sizeof(textBuffer), "%+.2f", pitchDeg);
-        drawCardValue(LEFT_X, BOTTOM_Y, textBuffer);
-    }
-
-    if (state.command.rollAngleCd != lastRollAngleCd)
-    {
-        lastRollAngleCd = state.command.rollAngleCd;
-        const float rollDeg = state.command.rollAngleCd / 100.0f;
-        snprintf(textBuffer, sizeof(textBuffer), "%+.2f", rollDeg);
-        drawCardValue(RIGHT_X, BOTTOM_Y, textBuffer);
-    }
-
-    const int16_t batteryCentivolts = static_cast<int16_t>(lroundf(state.inputs.batteryVoltage * 100.0f));
-
-    if (state.inputs.batteryPercent != lastBatteryPercent || batteryCentivolts != lastBatteryCentivolts)
-    {
-        lastBatteryPercent = state.inputs.batteryPercent;
-        lastBatteryCentivolts = batteryCentivolts;
+    if (redraw || state.inputs.batteryPercent != lastInputs.batteryPercent ||
+        lroundf(state.inputs.batteryVoltage * 100) != lroundf(lastInputs.batteryVoltage * 100))
         drawBatteryStatus(state.inputs.batteryPercent, state.inputs.batteryVoltage);
-    }
+    // These two labels retain their original meaning: pilot switch selections.
+    if (redraw || state.inputs.armEnabled != lastInputs.armEnabled) drawArmStatus(state.inputs.armEnabled);
+    if (redraw || state.inputs.flightMode != lastInputs.flightMode) drawModeStatus(state.inputs.flightMode);
 
-    if (!inputStatusWasDrawn || state.inputs.armEnabled != lastArmEnabled)
-    {
-        lastArmEnabled = state.inputs.armEnabled;
-        drawArmStatus(state.inputs.armEnabled);
-    }
-
-    if (!inputStatusWasDrawn || state.inputs.flightMode != lastFlightMode)
-    {
-        lastFlightMode = state.inputs.flightMode;
-        drawModeStatus(state.inputs.flightMode);
-    }
-
-    if (state.radio.telemetryValid != lastTelemetryValid ||
-        state.radio.droneBatteryMillivolts != lastDroneBatteryMv ||
-        state.radio.droneCurrentMilliamps != lastDroneCurrentMa)
-    {
-        lastTelemetryValid = state.radio.telemetryValid;
-        lastDroneBatteryMv = state.radio.droneBatteryMillivolts;
-        lastDroneCurrentMa = state.radio.droneCurrentMilliamps;
-
-        const float droneVoltage = state.radio.droneBatteryMillivolts / 1000.0f;
-        const float droneCurrent = state.radio.droneCurrentMilliamps / 1000.0f;
-        drawDronePower(state.radio.telemetryValid, droneVoltage, droneCurrent);
-    }
-
-    inputStatusWasDrawn = true;
-
-    if (!linkWasDrawn ||
-        state.radio.linkActive != lastLinkActive ||
-        state.radio.linkQualityPercent != lastLinkQuality ||
-        state.radio.signalBars != lastSignalBars)
-    {
-        linkWasDrawn = true;
-        lastLinkActive = state.radio.linkActive;
-        lastLinkQuality = state.radio.linkQualityPercent;
-        lastSignalBars = state.radio.signalBars;
-        drawLinkIndicator(state.radio.linkActive, state.radio.linkQualityPercent, state.radio.signalBars);
-    }
+    char text[24];
+    if (r.telemetryValid && isfinite(r.droneAltitudeEstimateCm)) snprintf(text, sizeof(text), "%.0f", r.droneAltitudeEstimateCm);
+    else snprintf(text, sizeof(text), "--");
+    drawFlightValue(0, text);
+    if (r.telemetryValid && isfinite(r.droneVerticalVelocityCms)) snprintf(text, sizeof(text), "%+.1f", r.droneVerticalVelocityCms);
+    else snprintf(text, sizeof(text), "--");
+    drawFlightValue(1, text);
+    if (r.tuneTelemetryValid && isfinite(r.droneVelocityXCms) && isfinite(r.droneVelocityYCms))
+        snprintf(text, sizeof(text), "%.1f", hypotf(r.droneVelocityXCms, r.droneVelocityYCms));
+    else snprintf(text, sizeof(text), "--");
+    drawFlightValue(2, text);
+    snprintf(text, sizeof(text), "%+.1f", state.command.yawRateDps10 / 10.0f);
+    drawFlightValue(3, text);
+    snprintf(text, sizeof(text), "%+.2f", state.command.pitchAngleCd / 100.0f);
+    drawFlightValue(4, text);
+    snprintf(text, sizeof(text), "%+.2f", state.command.rollAngleCd / 100.0f);
+    drawFlightValue(5, text);
+    lastRadio = r;
+    lastInputs = state.inputs;
 }

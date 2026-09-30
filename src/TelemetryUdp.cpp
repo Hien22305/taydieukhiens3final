@@ -114,51 +114,49 @@ void TelemetryUdp::update(const RadioState& radioState)
     haveSentTuneSequence = true;
 
     // =========================================================
-    // UDP - DEBUG POSITION HOLD (20 BIẾN)
+    // UDP - DEBUG POSITION HOLD (19 BIẾN)
     //
     //  1 Height (cm)
     //  2 Raw Flow X @1m (cm/s)
     //  3 Raw Flow Y @1m (cm/s)
-    //  4 Fused Velocity X (cm/s)
-    //  5 Fused Velocity Y (cm/s)
-    //  6 Position Error X (cm)
-    //  7 Position Error Y (cm)
-    //  8 Pitch Command (deg)
-    //  9 Roll Command (deg)
-    // 10 Actual Pitch (deg)
-    // 11 Actual Roll (deg)
-    // 12 Gyro Pitch (deg/s)
-    // 13 Gyro Roll (deg/s)
-    // 14 Motor 1 (0..255)
-    // 15 Motor 2 (0..255)
-    // 16 Motor 3 (0..255)
-    // 17 Motor 4 (0..255)
-    // 18 Flow Quality (0..255)
-    // 19 Range Quality (0..255)
-    // 20 Status Flags (bit field)
+    //  4 Current Velocity X (cm/s)
+    //  5 Current Velocity Y (cm/s)
+    //  6 Current Position X (cm)
+    //  7 Current Position Y (cm)
+    //  8 Target Position X (cm)
+    //  9 Target Position Y (cm)
+    // 10 Target Velocity X (cm/s)
+    // 11 Target Velocity Y (cm/s)
+    // 12 Pitch Command (deg)
+    // 13 Roll Command (deg)
+    // 14 Actual Pitch (deg)
+    // 15 Actual Roll (deg)
+    // 16 Flow Quality (0..255)
+    // 17 Range Quality (0..255)
+    // 18 Status Flags (bit field)
+    // 19 Tune Sequence
     // =========================================================
     udp.print("/*");
 
-    udp.print(radioState.droneHeightCm, 1);              udp.print(",");
+    udp.print(radioState.droneHeightCm, 1);                 udp.print(",");
     udp.print(static_cast<float>(radioState.droneRawFlowVelXAt1m) * 0.1f, 1); udp.print(",");
     udp.print(static_cast<float>(radioState.droneRawFlowVelYAt1m) * 0.1f, 1); udp.print(",");
-    udp.print(radioState.droneVelocityXCms, 1);           udp.print(",");
-    udp.print(radioState.droneVelocityYCms, 1);           udp.print(",");
-    udp.print(radioState.dronePositionErrorXCm, 1);       udp.print(",");
-    udp.print(radioState.dronePositionErrorYCm, 1);       udp.print(",");
-    udp.print(radioState.dronePitchCommandDeg, 2);        udp.print(",");
-    udp.print(radioState.droneRollCommandDeg, 2);         udp.print(",");
-    udp.print(radioState.droneActualPitchDeg, 2);         udp.print(",");
-    udp.print(radioState.droneActualRollDeg, 2);          udp.print(",");
-    udp.print(radioState.droneGyroPitchDps, 1);           udp.print(",");
-    udp.print(radioState.droneGyroRollDps, 1);            udp.print(",");
-    udp.print(radioState.droneMotor1);                    udp.print(",");
-    udp.print(radioState.droneMotor2);                    udp.print(",");
-    udp.print(radioState.droneMotor3);                    udp.print(",");
-    udp.print(radioState.droneMotor4);                    udp.print(",");
-    udp.print(radioState.droneFlowQuality);               udp.print(",");
-    udp.print(radioState.droneRangeQuality);              udp.print(",");
-    udp.print(radioState.droneStatusFlags);
+    udp.print(radioState.droneVelocityXCms, 1);              udp.print(",");
+    udp.print(radioState.droneVelocityYCms, 1);              udp.print(",");
+    udp.print(radioState.dronePositionXCm, 1);               udp.print(",");
+    udp.print(radioState.dronePositionYCm, 1);               udp.print(",");
+    udp.print(radioState.droneTargetPositionXCm, 1);         udp.print(",");
+    udp.print(radioState.droneTargetPositionYCm, 1);         udp.print(",");
+    udp.print(radioState.droneTargetVelocityXCms, 1);        udp.print(",");
+    udp.print(radioState.droneTargetVelocityYCms, 1);        udp.print(",");
+    udp.print(radioState.dronePitchCommandDeg, 2);            udp.print(",");
+    udp.print(radioState.droneRollCommandDeg, 2);             udp.print(",");
+    udp.print(radioState.droneActualPitchDeg, 2);             udp.print(",");
+    udp.print(radioState.droneActualRollDeg, 2);              udp.print(",");
+    udp.print(radioState.droneFlowQuality);                   udp.print(",");
+    udp.print(radioState.droneRangeQuality);                  udp.print(",");
+    udp.print(radioState.droneStatusFlags);                   udp.print(",");
+    udp.print(radioState.tuneTelemetrySequence);
     udp.println("*/");
 
     udp.endPacket();

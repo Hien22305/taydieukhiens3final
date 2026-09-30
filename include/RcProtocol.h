@@ -10,7 +10,7 @@ namespace RcProtocol
     // ACK tách thành hai loại:
     // UI   -> TFT: pin, dòng, độ cao và góc.
     // TUNE -> ESP32: debug Position Hold để phát UDP sang Serial Studio.
-    constexpr uint32_t UI_TELEMETRY_MAGIC   = 0x5549544DUL; // "UITM"
+    constexpr uint32_t UI_TELEMETRY_MAGIC   = 0x55495432UL; // "UIT2": UI v2 includes measured VZ
     constexpr uint32_t TUNE_TELEMETRY_MAGIC = 0x54554E45UL; // "TUNE"
 
     constexpr uint16_t CONTROL_FLAG_ARM_ENABLE = 1U << 0;
@@ -71,6 +71,9 @@ namespace RcProtocol
         // 1 count = 0.01 degree
         int16_t yawAngleCd;
 
+        // Estimated vertical velocity: 0.1 cm/s/count, positive up.
+        int16_t verticalVelocityCms10;
+
         uint8_t sequence;
     };
 
@@ -83,44 +86,42 @@ namespace RcProtocol
         // 1: MTF height, 0.1 cm/count.
         int16_t heightCm10;
 
-        // 2-3: RAW MTF flow trực tiếp, chuẩn hóa @1m.
+        // 2-3: RAW MTF flow @1m, 0.1 cm/s/count.
         int16_t rawFlowXAt1mCms10;
         int16_t rawFlowYAt1mCms10;
 
-        // 4-5: Fused horizontal velocity.
+        // 4-5: Fused horizontal velocity, 0.1 cm/s/count.
         int16_t velocityXCms10;
         int16_t velocityYCms10;
 
-        // 6-7: Position error = target - current.
-        int16_t positionErrorXCm10;
-        int16_t positionErrorYCm10;
+        // 6-7: Current estimator position, 0.1 cm/count.
+        int16_t positionXCm10;
+        int16_t positionYCm10;
 
-        // 8-9: Position command, 0.5 degree/count.
+        // 8-9: Target position, 0.1 cm/count.
+        int16_t targetPositionXCm10;
+        int16_t targetPositionYCm10;
+
+        // 10-11: Target velocity, 1 cm/s/count.
+        int8_t targetVelocityXCms;
+        int8_t targetVelocityYCms;
+
+        // 12-13: Position Controller command, 0.5 degree/count.
         int8_t commandedPitchDeg05;
         int8_t commandedRollDeg05;
 
-        // 10-11: Actual IMU pitch/roll, 0.5 degree/count.
+        // 14-15: Actual IMU pitch/roll, 0.5 degree/count.
         int8_t actualPitchDeg05;
         int8_t actualRollDeg05;
 
-        // 12-13: Gyro pitch/roll, 2 degree/s/count.
-        int8_t gyroPitchDps2;
-        int8_t gyroRollDps2;
-
-        // 14-17: Motor outputs.
-        uint8_t motor1;
-        uint8_t motor2;
-        uint8_t motor3;
-        uint8_t motor4;
-
-        // 18-19: Sensor quality.
+        // 16-17: MTF quality.
         uint8_t flowQuality;
         uint8_t rangeQuality;
 
+        // 18-19: status + sequence.
         uint8_t statusFlags;
         uint8_t sequence;
     };
-
     static_assert(sizeof(RcPacket) == 24, "RcPacket size must be 24 bytes");
     static_assert(sizeof(PidConfigPacket) == 32, "PidConfigPacket size must be 32 bytes");
     static_assert(sizeof(UiTelemetryPacket) == 16, "UiTelemetryPacket size must be 16 bytes");

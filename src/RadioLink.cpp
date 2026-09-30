@@ -226,6 +226,9 @@ namespace
                 telemetry.yawAngleCd
             ) * 0.01f;
 
+        state.droneVerticalVelocityCms =
+            static_cast<float>(telemetry.verticalVelocityCms10) * 0.1f;
+
         state.telemetrySequence =
             telemetry.sequence;
 
@@ -252,44 +255,59 @@ namespace
         state.droneHeightCm =
             static_cast<float>(telemetry.heightCm10) * 0.1f;
 
-        // 2-3: RAW MTF flow directly from drone, normalized @1m.
-        state.droneRawFlowVelXAt1m =
-            telemetry.rawFlowXAt1mCms10;
+        // 2-3: RAW MTF flow directly from drone, 0.1 cm/s/count.
+        state.droneRawFlowVelXAt1m = telemetry.rawFlowXAt1mCms10;
+        state.droneRawFlowVelYAt1m = telemetry.rawFlowYAt1mCms10;
 
-        state.droneRawFlowVelYAt1m =
-            telemetry.rawFlowYAt1mCms10;
+        // Alias cũ để UI/code cũ vẫn compile.
+        state.droneRawFlowX = telemetry.rawFlowXAt1mCms10;
+        state.droneRawFlowY = telemetry.rawFlowYAt1mCms10;
 
-        // Giữ alias cũ để UI/code cũ vẫn có giá trị.
-        state.droneRawFlowX =
-            telemetry.rawFlowXAt1mCms10;
-        state.droneRawFlowY =
-            telemetry.rawFlowYAt1mCms10;
-
-        // 4-5: Fused horizontal velocity.
+        // 4-5: Fused horizontal velocity, 0.1 cm/s/count.
         state.droneVelocityXCms =
             static_cast<float>(telemetry.velocityXCms10) * 0.1f;
-
         state.droneVelocityYCms =
             static_cast<float>(telemetry.velocityYCms10) * 0.1f;
 
-        // 6-7: Position error = target - current.
+        // 6-7: Current estimator position, 0.1 cm/count.
+        state.dronePositionXCm =
+            static_cast<float>(telemetry.positionXCm10) * 0.1f;
+        state.dronePositionYCm =
+            static_cast<float>(telemetry.positionYCm10) * 0.1f;
+
+        // 8-9: Target position, 0.1 cm/count.
+        state.droneTargetPositionXCm =
+            static_cast<float>(telemetry.targetPositionXCm10) * 0.1f;
+        state.droneTargetPositionYCm =
+            static_cast<float>(telemetry.targetPositionYCm10) * 0.1f;
+
+        // Tự tính lại position error = target - current để các UI cũ vẫn dùng được.
         state.dronePositionErrorXCm =
-            static_cast<float>(telemetry.positionErrorXCm10) * 0.1f;
-
+            state.droneTargetPositionXCm - state.dronePositionXCm;
         state.dronePositionErrorYCm =
-            static_cast<float>(telemetry.positionErrorYCm10) * 0.1f;
+            state.droneTargetPositionYCm - state.dronePositionYCm;
 
-        // 8-9: Position Controller command, 0.5 degree/count.
+        // 10-11: Target velocity, 1 cm/s/count.
+        state.droneTargetVelocityXCms =
+            static_cast<float>(telemetry.targetVelocityXCms);
+        state.droneTargetVelocityYCms =
+            static_cast<float>(telemetry.targetVelocityYCms);
+
+        // Velocity error is still useful for tuning, derive locally.
+        state.droneVelocityErrorXCms =
+            state.droneTargetVelocityXCms - state.droneVelocityXCms;
+        state.droneVelocityErrorYCms =
+            state.droneTargetVelocityYCms - state.droneVelocityYCms;
+
+        // 12-13: Position command, 0.5 degree/count.
         state.dronePitchCommandDeg =
             static_cast<float>(telemetry.commandedPitchDeg05) * 0.5f;
-
         state.droneRollCommandDeg =
             static_cast<float>(telemetry.commandedRollDeg05) * 0.5f;
 
-        // 10-11: Actual IMU attitude, 0.5 degree/count.
+        // 14-15: Actual IMU attitude, 0.5 degree/count.
         state.droneActualPitchDeg =
             static_cast<float>(telemetry.actualPitchDeg05) * 0.5f;
-
         state.droneActualRollDeg =
             static_cast<float>(telemetry.actualRollDeg05) * 0.5f;
 
@@ -297,36 +315,11 @@ namespace
         state.dronePitchDeg = state.droneActualPitchDeg;
         state.droneRollDeg = state.droneActualRollDeg;
 
-        // 12-13: Gyro pitch/roll, 2 degree/s/count.
-        state.droneGyroPitchDps =
-            static_cast<float>(telemetry.gyroPitchDps2) * 2.0f;
-
-        state.droneGyroRollDps =
-            static_cast<float>(telemetry.gyroRollDps2) * 2.0f;
-
-        // Đồng bộ alias cũ.
-        state.droneYawRateDps10 = 0;
-        state.droneYawRateDps = 0.0f;
-
-        // 14-17: Motor outputs 0..255.
-        state.droneMotor1 = telemetry.motor1;
-        state.droneMotor2 = telemetry.motor2;
-        state.droneMotor3 = telemetry.motor3;
-        state.droneMotor4 = telemetry.motor4;
-
-        // 18-19: Sensor quality.
+        // 16-17: Sensor quality.
         state.droneFlowQuality = telemetry.flowQuality;
         state.droneRangeQuality = telemetry.rangeQuality;
 
-        // Status flags giữ đúng định nghĩa từ drone:
-        // bit0 rangeHealthy
-        // bit1 altitudeHoldActive
-        // bit2 laserHealthy
-        // bit3 flowHealthy
-        // bit4 flowFresh
-        // bit5 positionActive
-        // bit6 yawPaused
-        // bit7 armed
+        // 18: Status flags.
         state.droneStatusFlags = telemetry.statusFlags;
         state.droneLaserHealthy =
             (telemetry.statusFlags & 0x04U) != 0;
@@ -341,22 +334,19 @@ namespace
         state.droneArmed =
             (telemetry.statusFlags & 0x80U) != 0;
 
-        // Các field cũ không còn truyền trực tiếp trong gói 32 byte.
-        // Không tự gán giá trị "giả" cho corrected flow / accel / target velocity.
+        // Các field không còn nằm trong gói TUNE mới.
         state.droneVelocityRawXCms = 0.0f;
         state.droneVelocityRawYCms = 0.0f;
         state.droneCorrectedFlowX = 0;
         state.droneCorrectedFlowY = 0;
         state.droneImuAccelXCms2 = 0.0f;
         state.droneImuAccelYCms2 = 0.0f;
-        state.droneTargetVelocityXCms = 0.0f;
-        state.droneTargetVelocityYCms = 0.0f;
-        state.droneVelocityErrorXCms = 0.0f;
-        state.droneVelocityErrorYCms = 0.0f;
-        state.dronePositionXCm = 0.0f;
-        state.dronePositionYCm = 0.0f;
-        state.droneTargetPositionXCm = 0.0f;
-        state.droneTargetPositionYCm = 0.0f;
+        state.droneGyroPitchDps = 0.0f;
+        state.droneGyroRollDps = 0.0f;
+        state.droneMotor1 = 0;
+        state.droneMotor2 = 0;
+        state.droneMotor3 = 0;
+        state.droneMotor4 = 0;
 
         state.tuneTelemetrySequence = telemetry.sequence;
         state.lastTuneTelemetryTimeMs = now;
@@ -389,7 +379,8 @@ namespace
         uint32_t magic = 0;
         memcpy(&magic, raw, sizeof(magic));
 
-        if (magic == RcProtocol::UI_TELEMETRY_MAGIC)
+        if (magic == RcProtocol::UI_TELEMETRY_MAGIC &&
+            payloadSize == sizeof(RcProtocol::UiTelemetryPacket))
         {
             RcProtocol::UiTelemetryPacket telemetry {};
             // Copy an toàn đúng kích thước struct
@@ -397,7 +388,8 @@ namespace
             return decodeUiTelemetry(telemetry, now, state);
         }
 
-        if (magic == RcProtocol::TUNE_TELEMETRY_MAGIC)
+        if (magic == RcProtocol::TUNE_TELEMETRY_MAGIC &&
+            payloadSize == sizeof(RcProtocol::TuneTelemetryPacket))
         {
             RcProtocol::TuneTelemetryPacket telemetry {};
             // Copy an toàn theo kích thước struct 32 byte

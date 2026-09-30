@@ -1,0 +1,6 @@
+nrf24/RF24@^1.6.1
+https://github.com/PaulStoffregen/XPT2046_Touchscreen.git
+adafruit/Adafruit ST7735 and ST7789 Library
+bodmer/TJpg_Decoder
+https://github.com/bitbank2/JPEGDEC.git
+adafruit/Adafruit GFX Library
