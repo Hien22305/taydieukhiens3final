@@ -9,6 +9,7 @@ namespace RadioLink
     void update(
         const ControlCommand& command,
         const ImuTuningState& imuTuning,
+        const PositionTuningState& positionTuning,
         const ControllerInputState& inputs,
         RadioState& state
     );

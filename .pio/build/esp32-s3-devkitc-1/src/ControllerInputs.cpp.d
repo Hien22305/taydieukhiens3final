@@ -180,4 +180,5 @@
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32s3/include/esp_hw_support/include/soc/esp32/spiram.h \
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/cores/esp32/io_pin_remap.h \
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/cores/esp32/Arduino.h \
- include/Pins.h include/ControllerInputs.h include/ControllerState.h
+ include/Pins.h include/ControllerInputs.h include/ControllerState.h \
+ include/RcProtocol.h

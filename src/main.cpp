@@ -68,6 +68,7 @@ void loop()
     RadioLink::update(
         controllerState.command,
         controllerState.imuTuning,
+        controllerState.positionTuning,
         controllerState.inputs,
         controllerState.radio
     );

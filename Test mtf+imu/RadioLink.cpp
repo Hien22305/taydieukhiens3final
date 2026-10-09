@@ -15,106 +15,93 @@ namespace
     bool radioReady = false;
     uint32_t lastRequestMs = 0;
     uint32_t requestSequence = 0;
+    uint32_t telemetrySequence = 0;
 
-    constexpr uint32_t REQUEST_INTERVAL_MS = 20UL; // 50 Hz
-
-    uint32_t decodeAgeTimestamp(
-        uint32_t timestampUs,
-        uint16_t age100us
-    )
-    {
-        const uint32_t ageUs =
-            static_cast<uint32_t>(age100us) * 100UL;
-
-        return timestampUs - ageUs;
-    }
+    constexpr uint32_t REQUEST_INTERVAL_MS = 10UL; // 100 Hz
 
     bool decodeTelemetry(
-        const RcProtocol::RotationTelemetryPacket& packet,
+        const RcProtocol::TuneTelemetryPacket& packet,
         RadioLink::Telemetry& telemetry
     )
     {
-        if (
-            packet.magic !=
-            RcProtocol::ROTATION_TELEMETRY_MAGIC
-        )
-        {
-            return false;
-        }
-
-        telemetry.timestampUs =
-            packet.timestampUs;
-
-        telemetry.sequence =
-            packet.sequence;
-
-        telemetry.mtfDistanceMm =
-            packet.mtfDistanceMm;
+        telemetry.timestampUs = packet.timestampUs;
+        telemetry.sequence = telemetrySequence++;
 
         telemetry.mtfHeightCm =
-            static_cast<float>(packet.mtfDistanceMm) * 0.1f;
+            static_cast<float>(packet.heightCm10) * 0.1f;
+        telemetry.mtfDistanceMm =
+            static_cast<uint16_t>(
+                constrain(
+                    lroundf(telemetry.mtfHeightCm * 10.0f),
+                    0L,
+                    65535L
+                )
+            );
 
         telemetry.flowXAt1m =
-            packet.flowXAt1m;
-
+            static_cast<int32_t>(packet.rawFlowXAt1mCms);
         telemetry.flowYAt1m =
-            packet.flowYAt1m;
-
-        telemetry.flowQuality =
-            packet.flowQuality;
+            static_cast<int32_t>(packet.rawFlowYAt1mCms);
+        telemetry.flowQuality = packet.flowQuality;
 
         telemetry.flowAge100us =
-            packet.flowAge100us;
-
+            packet.flowAgeMs == 255U
+                ? 65535U
+                : static_cast<uint16_t>(packet.flowAgeMs) * 10U;
         telemetry.flowAgeMs =
-            static_cast<float>(packet.flowAge100us) * 0.1f;
-
-        if (packet.flowAge100us == 65535U)
-        {
-            telemetry.flowTimestampUs = 0;
-        }
-        else
-        {
-            telemetry.flowTimestampUs =
-                decodeAgeTimestamp(
-                    packet.timestampUs,
-                    packet.flowAge100us
-                );
-        }
-
-        telemetry.imuAge100us =
-            packet.imuAge100us;
-
-        telemetry.imuAgeMs =
-            static_cast<float>(packet.imuAge100us) * 0.1f;
-
-        if (packet.imuAge100us == 65535U)
-        {
-            telemetry.imuTimestampUs = 0;
-        }
-        else
-        {
-            telemetry.imuTimestampUs =
-                decodeAgeTimestamp(
-                    packet.timestampUs,
-                    packet.imuAge100us
-                );
-        }
+            static_cast<float>(packet.flowAgeMs);
+        telemetry.flowTimestampUs =
+            packet.flowAgeMs == 255U
+                ? 0U
+                : packet.timestampUs -
+                    static_cast<uint32_t>(packet.flowAgeMs) * 1000UL;
 
         telemetry.gyroRollDps =
             static_cast<float>(packet.gyroRollDpsX10) * 0.1f;
-
         telemetry.gyroPitchDps =
             static_cast<float>(packet.gyroPitchDpsX10) * 0.1f;
+        telemetry.gyroYawDps =
+            static_cast<float>(packet.gyroYawDpsX10) * 0.1f;
 
-        telemetry.rangeFresh =
-            (packet.flags & 0x01U) != 0U;
+        telemetry.rollDeg =
+            static_cast<float>(packet.rollDegX10) * 0.1f;
+        telemetry.pitchDeg =
+            static_cast<float>(packet.pitchDegX10) * 0.1f;
 
+        telemetry.mtfVelocityXCms =
+            static_cast<float>(packet.mtfVelocityXCms10) * 0.1f;
+        telemetry.mtfVelocityYCms =
+            static_cast<float>(packet.mtfVelocityYCms10) * 0.1f;
+        telemetry.kalmanVelocityXCms =
+            static_cast<float>(packet.kalmanVelocityXCms10) * 0.1f;
+        telemetry.kalmanVelocityYCms =
+            static_cast<float>(packet.kalmanVelocityYCms10) * 0.1f;
+
+        telemetry.positionValid =
+            packet.positionXCm10 != INT16_MIN &&
+            packet.positionYCm10 != INT16_MIN;
+
+        if (telemetry.positionValid)
+        {
+            telemetry.positionXCm =
+                static_cast<float>(packet.positionXCm10) * 0.1f;
+            telemetry.positionYCm =
+                static_cast<float>(packet.positionYCm10) * 0.1f;
+        }
+        else
+        {
+            telemetry.positionXCm = 0.0f;
+            telemetry.positionYCm = 0.0f;
+        }
+
+        // The optimized packet intentionally omits the old health-bit field.
+        // Reconstruct only the useful local validity information needed by UI.
+        telemetry.rangeHealthy = telemetry.mtfHeightCm > 0.0f;
+        telemetry.rangeFresh = telemetry.rangeHealthy;
+        telemetry.flowHealthy = telemetry.flowQuality > 0U;
         telemetry.flowFresh =
-            (packet.flags & 0x02U) != 0U;
-
-        telemetry.imuHealthy =
-            (packet.flags & 0x04U) != 0U;
+            packet.flowAgeMs < 255U;
+        telemetry.imuHealthy = true;
 
         telemetry.valid = true;
         return true;
@@ -131,10 +118,10 @@ namespace
 
             if (
                 payloadSize ==
-                sizeof(RcProtocol::RotationTelemetryPacket)
+                sizeof(RcProtocol::TuneTelemetryPacket)
             )
             {
-                RcProtocol::RotationTelemetryPacket packet {};
+                RcProtocol::TuneTelemetryPacket packet {};
 
                 radio.read(
                     &packet,

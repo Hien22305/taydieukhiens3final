@@ -257,7 +257,7 @@ namespace
     void drawLinkIndicator(bool linkActive, uint8_t qualityPercent, uint8_t signalBars)
     {
         (void)signalBars;
-        tft.fillRect(88, 1, 120, 31, ST77XX_BLACK);
+        tft.fillRect(88, 1, 120, 15, ST77XX_BLACK); // Keep the SAT line below.
         tft.setTextColor(linkActive ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
         char text[16];
         if (linkActive) snprintf(text, sizeof(text), "LINK %u%%", qualityPercent);
@@ -701,8 +701,28 @@ void DisplayUI::update(ControllerState& state)
         r.telemetryValid != lastRadio.telemetryValid || r.tuneTelemetryValid != lastRadio.tuneTelemetryValid)
     {
         drawLinkIndicator(r.linkActive, r.linkQualityPercent, r.signalBars);
-        tft.setTextColor(r.telemetryValid && r.tuneTelemetryValid ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
-        const char* status = !r.telemetryValid ? "NO DATA" : (!r.tuneTelemetryValid ? "NO VXY" : "DATA OK");
+
+    }
+    if (redraw || r.telemetryValid != lastRadio.telemetryValid ||
+        r.gpsUiFlags != lastRadio.gpsUiFlags || r.gpsSatellitesView != lastRadio.gpsSatellitesView ||
+        r.gpsSatellitesUsed != lastRadio.gpsSatellitesUsed)
+    {
+        char status[24], seen[5], used[5];
+        uint16_t color = ST77XX_YELLOW;
+        if (!r.telemetryValid) { snprintf(status, sizeof(status), "NO DATA"); color = ST77XX_RED; }
+        else if (!(r.gpsUiFlags & RcProtocol::GPS_LINK)) { snprintf(status, sizeof(status), "GPS LOST"); color = ST77XX_RED; }
+        else {
+            if (r.gpsUiFlags & RcProtocol::GPS_VIEW) snprintf(seen, sizeof(seen), "%u", r.gpsSatellitesView);
+            else snprintf(seen, sizeof(seen), "--");
+            if (r.gpsUiFlags & RcProtocol::GPS_USED) snprintf(used, sizeof(used), "%u", r.gpsSatellitesUsed);
+            else snprintf(used, sizeof(used), "--");
+            const bool fixed = (r.gpsUiFlags & RcProtocol::GPS_FIX) != 0;
+            snprintf(status, sizeof(status), "SAT %s/%s %s", seen, used, fixed ? "FIX" : "WAIT");
+            if (fixed) color = ST77XX_GREEN;
+        }
+        // Erase the whole old string (including FIX -> WAIT and digit changes).
+        tft.fillRect(88, 18, 120, 13, ST77XX_BLACK);
+        tft.setTextColor(color, ST77XX_BLACK);
         drawCenteredText(status, 88, 20, 120, 1);
     }
     if (redraw || state.inputs.batteryPercent != lastInputs.batteryPercent ||
@@ -721,7 +741,7 @@ void DisplayUI::update(ControllerState& state)
     drawFlightValue(1, text);
     if (r.tuneTelemetryValid && isfinite(r.droneVelocityXCms) && isfinite(r.droneVelocityYCms))
         snprintf(text, sizeof(text), "%.1f", hypotf(r.droneVelocityXCms, r.droneVelocityYCms));
-    else snprintf(text, sizeof(text), "--");
+    else snprintf(text, sizeof(text), "NO VXY");
     drawFlightValue(2, text);
     snprintf(text, sizeof(text), "%+.1f", state.command.yawRateDps10 / 10.0f);
     drawFlightValue(3, text);

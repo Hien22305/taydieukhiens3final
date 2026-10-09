@@ -27,6 +27,10 @@ namespace
     uint32_t lastQualityUpdateMs = 0;
     uint32_t lastSuccessfulAckMs = 0;
     uint32_t lastPidSendMs = 0;
+    uint32_t lastPositionSendMs = 0;
+    constexpr uint32_t POSITION_RESEND_INTERVAL_MS = 200;
+    // Resend while disarmed even after ACK: a FC reboot loses runtime gains.
+    constexpr uint32_t POSITION_REFRESH_INTERVAL_MS = 2000;
 
     float filteredQuality = 0.0f;
     bool qualityFilterInitialized = false;
@@ -122,6 +126,12 @@ namespace
     {
         state.telemetryValid = false;
         state.tuneTelemetryValid = false;
+        state.gpsTelemetryValid = state.magTelemetryValid = false;
+        state.gpsTelemetry = RcProtocol::GpsTelemetryPacket{};
+        state.magTelemetry = RcProtocol::MagTelemetryPacket{};
+        state.lastGpsTelemetryTimeMs = state.lastMagTelemetryTimeMs = 0;
+        state.gpsUiFlags = 0;
+        state.gpsSatellitesUsed = state.gpsSatellitesView = state.gpsFixType = 0;
 
         state.droneRawFlowVelXAt1m = 0;
         state.droneRawFlowVelYAt1m = 0;
@@ -151,6 +161,7 @@ namespace
         state.droneYawPaused = false;
         state.droneArmed = false;
         state.dronePidRevision = 0;
+        state.dronePositionRevision = 0;
         state.telemetrySequence = 0;
         state.tuneTelemetrySequence = 0;
         state.droneFlowSequence = 0;
@@ -229,6 +240,10 @@ namespace
         state.droneVerticalVelocityCms =
             static_cast<float>(telemetry.verticalVelocityCms10) * 0.1f;
 
+        state.gpsSatellitesUsed = telemetry.gpsSatellitesUsed;
+        state.gpsSatellitesView = telemetry.gpsSatellitesView;
+        state.gpsFixType = telemetry.gpsFixType;
+        state.gpsUiFlags = telemetry.gpsFlags;
         state.telemetrySequence =
             telemetry.sequence;
 
@@ -255,88 +270,82 @@ namespace
         state.droneHeightCm =
             static_cast<float>(telemetry.heightCm10) * 0.1f;
 
-        // 2-3: RAW MTF flow directly from drone, 0.1 cm/s/count.
+        // 2-3: RAW MTF flow @1m, 0.1 cm/s/count.
         state.droneRawFlowVelXAt1m = telemetry.rawFlowXAt1mCms10;
         state.droneRawFlowVelYAt1m = telemetry.rawFlowYAt1mCms10;
-
-        // Alias cũ để UI/code cũ vẫn compile.
         state.droneRawFlowX = telemetry.rawFlowXAt1mCms10;
         state.droneRawFlowY = telemetry.rawFlowYAt1mCms10;
 
-        // 4-5: Fused horizontal velocity, 0.1 cm/s/count.
+        // 4-5: V_MTF after gyro/yaw compensation + height scaling +
+        // body -> hold-frame conversion, 1 cm/s/count.
+        state.droneVelocityRawXCms =
+            static_cast<float>(telemetry.mtfVelocityXCms);
+        state.droneVelocityRawYCms =
+            static_cast<float>(telemetry.mtfVelocityYCms);
+
+        // 6-7: Fused horizontal velocity, 0.1 cm/s/count.
         state.droneVelocityXCms =
             static_cast<float>(telemetry.velocityXCms10) * 0.1f;
         state.droneVelocityYCms =
             static_cast<float>(telemetry.velocityYCms10) * 0.1f;
 
-        // 6-7: Current estimator position, 0.1 cm/count.
+        // 8-9: Current estimator position, 0.1 cm/count.
         state.dronePositionXCm =
             static_cast<float>(telemetry.positionXCm10) * 0.1f;
         state.dronePositionYCm =
             static_cast<float>(telemetry.positionYCm10) * 0.1f;
 
-        // 8-9: Target position, 0.1 cm/count.
+        // 10-11: Target position, 0.1 cm/count.
         state.droneTargetPositionXCm =
             static_cast<float>(telemetry.targetPositionXCm10) * 0.1f;
         state.droneTargetPositionYCm =
             static_cast<float>(telemetry.targetPositionYCm10) * 0.1f;
 
-        // Tự tính lại position error = target - current để các UI cũ vẫn dùng được.
         state.dronePositionErrorXCm =
             state.droneTargetPositionXCm - state.dronePositionXCm;
         state.dronePositionErrorYCm =
             state.droneTargetPositionYCm - state.dronePositionYCm;
 
-        // 10-11: Target velocity, 1 cm/s/count.
+        // 12-13: Target velocity, 1 cm/s/count.
         state.droneTargetVelocityXCms =
             static_cast<float>(telemetry.targetVelocityXCms);
         state.droneTargetVelocityYCms =
             static_cast<float>(telemetry.targetVelocityYCms);
 
-        // Velocity error is still useful for tuning, derive locally.
         state.droneVelocityErrorXCms =
             state.droneTargetVelocityXCms - state.droneVelocityXCms;
         state.droneVelocityErrorYCms =
             state.droneTargetVelocityYCms - state.droneVelocityYCms;
 
-        // 12-13: Position command, 0.5 degree/count.
+        // 14-15: Position command, 0.5 degree/count.
         state.dronePitchCommandDeg =
             static_cast<float>(telemetry.commandedPitchDeg05) * 0.5f;
         state.droneRollCommandDeg =
             static_cast<float>(telemetry.commandedRollDeg05) * 0.5f;
 
-        // 14-15: Actual IMU attitude, 0.5 degree/count.
+        // 16-17: Actual IMU pitch/roll, 0.5 degree/count.
         state.droneActualPitchDeg =
             static_cast<float>(telemetry.actualPitchDeg05) * 0.5f;
         state.droneActualRollDeg =
             static_cast<float>(telemetry.actualRollDeg05) * 0.5f;
 
-        // Đồng bộ alias cũ đang dùng trong UI.
         state.dronePitchDeg = state.droneActualPitchDeg;
         state.droneRollDeg = state.droneActualRollDeg;
 
-        // 16-17: Sensor quality.
+        // 18: MTF flow quality.
         state.droneFlowQuality = telemetry.flowQuality;
-        state.droneRangeQuality = telemetry.rangeQuality;
 
-        // 18: Status flags.
-        state.droneStatusFlags = telemetry.statusFlags;
-        state.droneLaserHealthy =
-            (telemetry.statusFlags & 0x04U) != 0;
-        state.droneAltitudeHold =
-            (telemetry.statusFlags & 0x02U) != 0;
-        state.dronePositionActive =
-            (telemetry.statusFlags & 0x20U) != 0;
-        state.droneFlowFresh =
-            (telemetry.statusFlags & 0x10U) != 0;
-        state.droneYawPaused =
-            (telemetry.statusFlags & 0x40U) != 0;
-        state.droneArmed =
-            (telemetry.statusFlags & 0x80U) != 0;
+        // These legacy status fields are not part of the Position Hold packet.
+        state.droneRangeQuality = 0;
+        state.droneStatusFlags = 0;
+        state.droneLaserHealthy = false;
+        state.droneAltitudeHold = false;
+        state.dronePositionActive = false;
+        state.droneFlowFresh = false;
+        state.droneYawPaused = false;
+        state.droneArmed = false;
 
-        // Các field không còn nằm trong gói TUNE mới.
-        state.droneVelocityRawXCms = 0.0f;
-        state.droneVelocityRawYCms = 0.0f;
+        // Not present in the 32-byte Position Hold packet.
         state.droneCorrectedFlowX = 0;
         state.droneCorrectedFlowY = 0;
         state.droneImuAccelXCms2 = 0.0f;
@@ -355,14 +364,15 @@ namespace
         return true;
     }
 
-    bool readTelemetry(uint32_t now, RadioState& state)
+    bool readTelemetry(uint32_t now, RadioState& state,
+                       const PositionTuningState& tuning)
     {
         if (!radio.available()) return false;
 
         const uint8_t payloadSize = radio.getDynamicPayloadSize();
         
         // Chấp nhận mọi gói tin <= 32 byte.
-        // UI = 16 byte, Tune telemetry mới = 32 byte.
+        // UI = 20 bytes; Tune, GPS and MAG = 32 bytes each.
         if (payloadSize == 0 || payloadSize > 32U)
         {
             uint8_t dump[32] {};
@@ -378,7 +388,33 @@ namespace
 
         uint32_t magic = 0;
         memcpy(&magic, raw, sizeof(magic));
+        if (magic == RcProtocol::POSITION_CONFIG_ACK_MAGIC &&
+            payloadSize == sizeof(RcProtocol::PositionConfigAckPacket))
+        {
+            RcProtocol::PositionConfigAckPacket ack {};
+            memcpy(&ack, raw, sizeof(ack));
+            // ACK must match both current revision and all requested values.
+            if (ack.revision == tuning.positionRevision &&
+                ack.Kp_Pos_XY == tuning.Kp_Pos_XY &&
+                ack.Kp_Vel_XY == tuning.Kp_Vel_XY &&
+                ack.Kp_Pilot_Vel_XY == tuning.Kp_Pilot_Vel_XY &&
+                ack.Ki_Vel_XY == tuning.Ki_Vel_XY &&
+                ack.Kd_Vel_XY == tuning.Kd_Vel_XY &&
+                ack.K_BRAKE_XY == tuning.K_BRAKE_XY)
+                state.dronePositionRevision = ack.revision;
+            return true;
+        }
 
+        if (magic == RcProtocol::GPS_TELEMETRY_MAGIC && payloadSize == sizeof(RcProtocol::GpsTelemetryPacket)) {
+            memcpy(&state.gpsTelemetry, raw, sizeof(state.gpsTelemetry));
+            state.lastGpsTelemetryTimeMs = now; state.gpsTelemetryValid = true;
+            return true;
+        }
+        if (magic == RcProtocol::MAG_TELEMETRY_MAGIC && payloadSize == sizeof(RcProtocol::MagTelemetryPacket)) {
+            memcpy(&state.magTelemetry, raw, sizeof(state.magTelemetry));
+            state.lastMagTelemetryTimeMs = now; state.magTelemetryValid = true;
+            return true;
+        }
         if (magic == RcProtocol::UI_TELEMETRY_MAGIC &&
             payloadSize == sizeof(RcProtocol::UiTelemetryPacket))
         {
@@ -420,6 +456,20 @@ namespace
         packet.yawRateKi = toScaled(tuning.yawRateKi, RcProtocol::RATE_KI_SCALE, 0.0f, 100.0f);
 
         return radio.write(&packet, sizeof(packet));
+    }
+
+    bool sendPositionConfig(const PositionTuningState& tuning)
+    {
+        RcProtocol::PositionConfigPacket p {};
+        p.magic = RcProtocol::POSITION_CONFIG_MAGIC;
+        p.revision = tuning.positionRevision;
+        p.Kp_Pos_XY = tuning.Kp_Pos_XY;
+        p.Kp_Vel_XY = tuning.Kp_Vel_XY;
+        p.Kp_Pilot_Vel_XY = tuning.Kp_Pilot_Vel_XY;
+        p.Ki_Vel_XY = tuning.Ki_Vel_XY;
+        p.Kd_Vel_XY = tuning.Kd_Vel_XY;
+        p.K_BRAKE_XY = tuning.K_BRAKE_XY;
+        return radio.write(&p, sizeof(p));
     }
 
     bool sendRcPacket(
@@ -488,6 +538,7 @@ bool RadioLink::begin(RadioState& state)
     const uint32_t now = millis();
     lastSuccessfulAckMs = 0;
     lastPidSendMs = 0;
+    lastPositionSendMs = 0;
     filteredQuality = 0.0f;
     qualityFilterInitialized = false;
     resetQualityWindow(now);
@@ -497,6 +548,7 @@ bool RadioLink::begin(RadioState& state)
 void RadioLink::update(
     const ControlCommand& command,
     const ImuTuningState& imuTuning,
+    const PositionTuningState& positionTuning,
     const ControllerInputState& inputs,
     RadioState& state
 )
@@ -513,10 +565,23 @@ void RadioLink::update(
         state.dronePidRevision;
     const bool pidRetryDue = now - lastPidSendMs >= PID_RESEND_INTERVAL_MS;
 
+    const bool positionNeedsSend =
+        positionTuning.positionRevision != state.dronePositionRevision;
+    const bool positionRetryDue =
+        now - lastPositionSendMs >= POSITION_RESEND_INTERVAL_MS;
+    const bool positionRefreshDue =
+        now - lastPositionSendMs >= POSITION_REFRESH_INTERVAL_MS;
+
     if (disarmedForConfig && pidNeedsSend && pidRetryDue)
     {
         state.lastSendOk = sendPidConfig(imuTuning);
         lastPidSendMs = now;
+    }
+    else if (disarmedForConfig &&
+             ((positionNeedsSend && positionRetryDue) || positionRefreshDue))
+    {
+        state.lastSendOk = sendPositionConfig(positionTuning);
+        lastPositionSendMs = now;
     }
     else
     {
@@ -525,7 +590,7 @@ void RadioLink::update(
 
     if (state.lastSendOk)
     {
-        readTelemetry(now, state);
+        readTelemetry(now, state, positionTuning);
     }
 
     state.lastArc = constrain(radio.getARC(), static_cast<uint8_t>(0), MAX_RETRY_COUNT);
@@ -545,6 +610,11 @@ void RadioLink::update(
 
     windowRetrySum += state.lastArc;
     updateLinkQuality(now, state);
+
+    if (state.gpsTelemetryValid && uint32_t(now - state.lastGpsTelemetryTimeMs) > 1000)
+        state.gpsTelemetryValid = false;
+    if (state.magTelemetryValid && uint32_t(now - state.lastMagTelemetryTimeMs) > 1000)
+        state.magTelemetryValid = false;
 
     if (state.telemetryValid && now - state.lastTelemetryTimeMs > 1000)
     {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include "RcProtocol.h"
 
 struct AxisState
 {
@@ -53,6 +54,17 @@ struct ImuTuningState
     uint32_t pidRevision = 1;
 };
 
+struct PositionTuningState
+{
+    float Kp_Pos_XY = 0.22f;
+    float Kp_Vel_XY = 0.20f;
+    float Kp_Pilot_Vel_XY = 0.30f;
+    float Ki_Vel_XY = 0.000f;
+    float Kd_Vel_XY = 0.000f;
+    float K_BRAKE_XY = 0.50f;
+
+    uint32_t positionRevision = 1;
+};
 struct RadioState
 {
     bool initialized = false;
@@ -67,6 +79,12 @@ struct RadioState
     uint32_t lastSendTimeMs = 0;
     bool telemetryValid = false;
     bool tuneTelemetryValid = false;
+    RcProtocol::GpsTelemetryPacket gpsTelemetry{};
+    RcProtocol::MagTelemetryPacket magTelemetry{};
+    bool gpsTelemetryValid = false, magTelemetryValid = false;
+    uint32_t lastGpsTelemetryTimeMs = 0, lastMagTelemetryTimeMs = 0;
+    uint8_t gpsSatellitesUsed = 0, gpsSatellitesView = 0, gpsFixType = 0;
+    uint16_t gpsUiFlags = 0;
 
     int16_t droneRawFlowVelXAt1m = 0;
     int16_t droneRawFlowVelYAt1m = 0;
@@ -101,6 +119,7 @@ struct RadioState
     bool droneYawPaused = false;
     bool droneArmed = false;
     uint8_t dronePidRevision = 0;
+    uint32_t dronePositionRevision = 0;
     uint8_t telemetrySequence = 0;
     uint8_t tuneTelemetrySequence = 0;
     uint16_t droneFlowSequence = 0;
@@ -175,6 +194,7 @@ struct ControllerState
     GimbalState gimbal;
     ControlCommand command;
     ImuTuningState imuTuning;
+    PositionTuningState positionTuning;
     RadioState radio;
     ControllerInputState inputs;
 };
