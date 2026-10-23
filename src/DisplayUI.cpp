@@ -9,6 +9,7 @@
 
 #include "Pins.h"
 #include "DisplayUI.h"
+#include "TelemetryUdp.h"
 #include "WebTuning.h"           // 🔥 BỔ SUNG ĐỂ GỌI HÀM LƯU FLASH
 
 
@@ -61,7 +62,7 @@ namespace
     {
         MAIN_SCREEN,
         TRIM_SCREEN,
-        YAW_SCREEN
+        WIFI_SCREEN
     };
     UiState currentUiState = UiState::MAIN_SCREEN;
 
@@ -78,8 +79,8 @@ namespace
 
     // Vùng chạm nút [ TRIM ] ở màn hình chính
     ButtonRect btnTrimMain = {266, 2, 50, 30}; 
-    ButtonRect btnViewMain = {212, 2, 50, 30};
-    ButtonRect btnBackYaw  = {260, 2, 55, 30};
+    ButtonRect btnWifiMain = {212, 2, 50, 30};
+    ButtonRect btnBackWifi  = {260, 2, 55, 30};
 
     // Các nút trên màn hình TRIM
     ButtonRect btnRollMinus  = {20,  60, 60, 40};
@@ -254,15 +255,23 @@ namespace
     // ========================================================
     // CÁC HÀM VẼ GIAO DIỆN CHÍNH CŨ GIỮ NGUYÊN
     // ========================================================
-    void drawLinkIndicator(bool linkActive, uint8_t qualityPercent, uint8_t signalBars)
+    void drawLinkIndicator(bool linkActive, bool statsValid, uint8_t ackPercent,
+                           uint32_t retriesLastSecond, uint8_t powerLevel)
     {
-        (void)signalBars;
-        tft.fillRect(88, 1, 120, 15, ST77XX_BLACK); // Keep the SAT line below.
+        tft.fillRect(88, 1, 120, 10, ST77XX_BLACK); // Header rows: LINK, SAT, HOME.
         tft.setTextColor(linkActive ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
-        char text[16];
-        if (linkActive) snprintf(text, sizeof(text), "LINK %u%%", qualityPercent);
-        else snprintf(text, sizeof(text), "LOST");
-        drawCenteredText(text, 88, 5, 120, 1);
+        static const char* const powerNames[] = {"MI", "LO", "HI", "MA"};
+        const char* powerName = powerLevel < 4 ? powerNames[powerLevel] : "--";
+        char text[32];
+        if (linkActive && statsValid)
+            snprintf(text, sizeof(text), "A%u%% R%lu %s", unsigned(ackPercent),
+                     static_cast<unsigned long>(retriesLastSecond), powerName);
+        else if (!linkActive && statsValid)
+            snprintf(text, sizeof(text), "LOST R%lu %s",
+                     static_cast<unsigned long>(retriesLastSecond), powerName);
+        else
+            snprintf(text, sizeof(text), "%s R-- %s", linkActive ? "A--" : "LOST", powerName);
+        drawCenteredText(text, 88, 2, 120, 1);
     }
 
     void drawBatteryStatus(uint8_t percent, float voltage)
@@ -296,14 +305,14 @@ namespace
         drawCenteredText(text, ARM_X, STATUS_Y + 7, ARM_W, 2);
     }
 
-    void drawModeStatus(FlightMode mode)
+    void drawModeStatus(FlightMode mode,bool active=true)
     {
         constexpr int16_t MODE_X = 199;
         constexpr int16_t MODE_W = 121;
         tft.fillRect(MODE_X, STATUS_Y + 1, MODE_W, STATUS_H - 2, ST77XX_BLACK);
         const bool positionHold = mode == FlightMode::PositionHold;
         tft.setTextColor(positionHold ? ST77XX_MAGENTA : ST77XX_CYAN, ST77XX_BLACK);
-        drawCenteredText(positionHold ? "POS HOLD" : "ALT HOLD", MODE_X, STATUS_Y + 7, MODE_W, 2);
+        drawCenteredText(positionHold ? (active?"POS HOLD":"POS WAIT") : "ALT HOLD", MODE_X, STATUS_Y + 7, MODE_W, 2);
     }
 
     void drawDronePower(bool valid, float voltage, float current)
@@ -320,261 +329,95 @@ namespace
         else snprintf(text, sizeof(text), "I -- A");
         tft.setCursor(5, 18); tft.print(text);
     }
-    void drawYawScreen(const ControllerState& state)
+    // Four saved profiles: selecting a row requests the connection immediately.
+    ButtonRect wifiRows[] = {
+        {8, 43, 304, 30}, {8, 77, 304, 30},
+        {8, 111, 304, 30}, {8, 145, 304, 30}
+    };
+
+    void drawWifiStatus(const ControllerState& state, bool force)
+    {
+        static uint32_t lastStatusMs = 0;
+        static TelemetryUdp::WifiState previousState = TelemetryUdp::WifiState::Off;
+        static int8_t previousSelection = -2;
+        static bool previousLocked = false;
+        static String previousIp;
+        static String previousPc;
+        const uint32_t now = millis();
+        if (!force && uint32_t(now - lastStatusMs) < 200) return;
+        lastStatusMs = now;
+        const auto status = TelemetryUdp::wifiState();
+        const int8_t selected = TelemetryUdp::selectedNetwork();
+        const bool locked = state.inputs.armEnabled || state.radio.droneArmed;
+        const String ip = TelemetryUdp::localAddress();
+        const String pc = selected >= 0 ? TelemetryUdp::computerAddress(selected) : "";
+        if (!force && status == previousState && selected == previousSelection &&
+            locked == previousLocked && ip == previousIp && pc == previousPc) return;
+        previousState = status;
+        previousSelection = selected;
+        previousLocked = locked;
+        previousIp = ip;
+        previousPc = pc;
+        for (uint8_t i = 0; i < TelemetryUdp::networkCount() && i < 4; ++i)
+        {
+            const bool active = selected == static_cast<int8_t>(i);
+            const uint16_t color = active ? (status == TelemetryUdp::WifiState::Connected ?
+                0x0320 : ST77XX_BLUE) : 0x4208;
+            drawButton(wifiRows[i], TelemetryUdp::networkName(i), color, ST77XX_WHITE, 2);
+        }
+        tft.fillRect(0, 181, SCREEN_W, 59, ST77XX_BLACK);
+        const char* label = "CHUA CHON MANG";
+        uint16_t color = ST77XX_YELLOW;
+        switch (status)
+        {
+            case TelemetryUdp::WifiState::Connecting: label = "DANG KET NOI..."; break;
+            case TelemetryUdp::WifiState::Connected: label = "DA KET NOI"; color = ST77XX_GREEN; break;
+            case TelemetryUdp::WifiState::Failed: label = "THAT BAI - SE THU LAI"; color = ST77XX_RED; break;
+            case TelemetryUdp::WifiState::Reconnecting: label = "MAT MANG - DANG NOI LAI"; break;
+            case TelemetryUdp::WifiState::Off: break;
+        }
+        tft.setTextColor(color, ST77XX_BLACK);
+        drawCenteredText(label, 0, 183, SCREEN_W, 1);
+        char text[48];
+        if (status == TelemetryUdp::WifiState::Connected)
+        {
+            snprintf(text, sizeof(text), "IP: %s", ip.c_str());
+            tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+            drawCenteredText(text, 0, 197, SCREEN_W, 1);
+            snprintf(text, sizeof(text), "PC: %s:8080", TelemetryUdp::computerAddress(selected));
+            drawCenteredText(text, 0, 210, SCREEN_W, 1);
+        }
+        else
+        {
+            tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+            drawCenteredText("UDP / WEB CHI BAT KHI CO WIFI", 0, 202, SCREEN_W, 1);
+        }
+        tft.setTextColor(locked ? ST77XX_RED : ST77XX_WHITE, ST77XX_BLACK);
+        drawCenteredText(locked ? "DISARM DE CHON MANG" : "CHAM TEN MANG DE KET NOI", 0, 228, SCREEN_W, 1);
+    }
+
+    void drawWifiScreen(const ControllerState& state)
     {
         tft.fillScreen(ST77XX_BLACK);
         tft.setTextWrap(false);
-
-        // ----------------------------
-        // Header
-        // ----------------------------
-        drawDronePower(
-            state.radio.telemetryValid,
-            state.radio.droneBatteryMillivolts / 1000.0f,
-            state.radio.droneCurrentMilliamps / 1000.0f
-        );
-
-        drawButton(
-            btnBackYaw,
-            "BACK",
-            ST77XX_BLUE,
-            ST77XX_WHITE,
-            1
-        );
-
-        tft.drawFastHLine(
-            0,
-            HEADER_H - 1,
-            SCREEN_W,
-            ST77XX_WHITE
-        );
-
-        // ----------------------------
-        // Tiêu đề
-        // ----------------------------
-        tft.setTextColor(
-            ST77XX_CYAN,
-            ST77XX_BLACK
-        );
-
-        drawCenteredText(
-            "DRONE HEADING",
-            0,
-            43,
-            SCREEN_W,
-            2
-        );
-
-        // ----------------------------
-        // Vòng hướng
-        // ----------------------------
-        constexpr int16_t CX = 160;
-        constexpr int16_t CY = 125;
-        constexpr int16_t R = 55;
-
-        tft.drawCircle(
-            CX,
-            CY,
-            R,
-            ST77XX_WHITE
-        );
-
-        // 0° = mũi drone hướng lên màn hình.
-        //
-        // yaw + = CCW.
-        const float yawRad =
-    -state.radio.droneYawDeg * 0.01745329252f;
-
-        const float sinYaw = sinf(yawRad);
-        const float cosYaw = cosf(yawRad);
-
-        const int16_t tipX =
-            CX + static_cast<int16_t>(
-                lroundf(sinYaw * R)
-            );
-
-        const int16_t tipY =
-            CY - static_cast<int16_t>(
-                lroundf(cosYaw * R)
-            );
-
-        // Trục tâm
-        tft.drawLine(
-            CX,
-            CY,
-            tipX,
-            tipY,
-            ST77XX_GREEN
-        );
-
-        // Đầu mũi tên
-        constexpr float ARROW_ANGLE = 0.45f;
-        constexpr float ARROW_LENGTH = 15.0f;
-
-        const float leftAngle =
-            yawRad + ARROW_ANGLE;
-
-        const float rightAngle =
-            yawRad - ARROW_ANGLE;
-
-        const int16_t leftX =
-            tipX - static_cast<int16_t>(
-                lroundf(
-                    sinf(leftAngle) *
-                    ARROW_LENGTH
-                )
-            );
-
-        const int16_t leftY =
-            tipY + static_cast<int16_t>(
-                lroundf(
-                    cosf(leftAngle) *
-                    ARROW_LENGTH
-                )
-            );
-
-        const int16_t rightX =
-            tipX - static_cast<int16_t>(
-                lroundf(
-                    sinf(rightAngle) *
-                    ARROW_LENGTH
-                )
-            );
-
-        const int16_t rightY =
-            tipY + static_cast<int16_t>(
-                lroundf(
-                    cosf(rightAngle) *
-                    ARROW_LENGTH
-                )
-            );
-
-        tft.drawLine(
-            tipX,
-            tipY,
-            leftX,
-            leftY,
-            ST77XX_GREEN
-        );
-
-        tft.drawLine(
-            tipX,
-            tipY,
-            rightX,
-            rightY,
-            ST77XX_GREEN
-        );
-
-        // ----------------------------
-        // YAW
-        // ----------------------------
-        if (!state.radio.telemetryValid) tft.fillCircle(CX, CY, R, ST77XX_BLACK);
-        char yawText[24];
-
-        if (state.radio.telemetryValid)
-        {
-            snprintf(
-                yawText,
-                sizeof(yawText),
-                "YAW %+.1f deg",
-                state.radio.droneYawDeg
-            );
-        }
-        else
-        {
-            snprintf(
-                yawText,
-                sizeof(yawText),
-                "YAW --"
-            );
-        }
-
-        tft.setTextColor(
-            ST77XX_WHITE,
-            ST77XX_BLACK
-        );
-
-        drawCenteredText(
-            yawText,
-            0,
-            185,
-            SCREEN_W,
-            2
-        );
-
-        // ----------------------------
-        // ALTITUDE
-        // ----------------------------
-        char altText[24];
-
-        if (state.radio.telemetryValid)
-        {
-            snprintf(
-                altText,
-                sizeof(altText),
-                "ALT %.0f cm",
-                state.radio.droneAltitudeEstimateCm
-            );
-        }
-        else
-        {
-            snprintf(
-                altText,
-                sizeof(altText),
-                "ALT --"
-            );
-        }
-
-        drawCenteredText(
-            altText,
-            0,
-            212,
-            SCREEN_W,
-            2
-        );
-    }
-    void updateYawScreen(const ControllerState& state)
-    {
-        // Repaint only the heading body; header power must remain live too.
-        // drawYawScreen uses a full redraw only when entering this page.
-        constexpr int16_t CX = 160, CY = 125, R = 55;
-        tft.fillRect(100, 65, 121, 116, ST77XX_BLACK);
-        tft.drawCircle(CX, CY, R, ST77XX_WHITE);
-        if (state.radio.telemetryValid)
-        {
-            const float a = -state.radio.droneYawDeg * 0.01745329252f;
-            const int16_t x = CX + lroundf(sinf(a) * R);
-            const int16_t y = CY - lroundf(cosf(a) * R);
-            tft.drawLine(CX, CY, x, y, ST77XX_GREEN);
-            tft.drawLine(x, y, x - lroundf(sinf(a + 0.45f) * 15),
-                         y + lroundf(cosf(a + 0.45f) * 15), ST77XX_GREEN);
-            tft.drawLine(x, y, x - lroundf(sinf(a - 0.45f) * 15),
-                         y + lroundf(cosf(a - 0.45f) * 15), ST77XX_GREEN);
-        }
-        tft.fillRect(0, 182, SCREEN_W, 23, ST77XX_BLACK);
-        tft.fillRect(0, 208, SCREEN_W, 25, ST77XX_BLACK);
-        char text[32];
-        tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-        if (state.radio.telemetryValid) snprintf(text, sizeof(text), "YAW %+.1f deg", state.radio.droneYawDeg);
-        else snprintf(text, sizeof(text), "YAW --");
-        drawCenteredText(text, 0, 185, SCREEN_W, 2);
-        if (state.radio.telemetryValid) snprintf(text, sizeof(text), "ALT %.0f cm", state.radio.droneAltitudeEstimateCm);
-        else snprintf(text, sizeof(text), "ALT --");
-        drawCenteredText(text, 0, 212, SCREEN_W, 2);
-        drawDronePower(state.radio.telemetryValid, state.radio.droneBatteryMillivolts / 1000.0f,
-                       state.radio.droneCurrentMilliamps / 1000.0f);
+        tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
+        drawCenteredText("CHON WIFI", 8, 12, 240, 2);
+        drawButton(btnBackWifi, "BACK", ST77XX_BLUE, ST77XX_WHITE, 1);
+        tft.drawFastHLine(0, 36, SCREEN_W, ST77XX_WHITE);
+        drawWifiStatus(state, true);
     }
 
     struct FlightCard { int16_t x, y, w; const char* label; const char* unit; uint16_t color; };
     const FlightCard flightCards[] = {
-        {6, 68, 202, "ALTITUDE", "cm", ST77XX_WHITE},
+        {6, 68, 98, "ALTITUDE", "cm", ST77XX_WHITE},
         {6, 125, 202, "VZ - LEN / XUONG", "cm/s", ST77XX_CYAN},
         {6, 182, 202, "VXY - BAY NGANG", "cm/s", ST77XX_GREEN},
         {214, 68, 100, "YAW RATE", "deg/s", ST77XX_WHITE},
         {214, 125, 100, "PITCH", "deg", ST77XX_WHITE},
-        {214, 182, 100, "ROLL", "deg", ST77XX_WHITE}
+        {214, 182, 100, "ROLL", "deg", ST77XX_WHITE},
+        {110, 68, 98, "D START", "m", ST77XX_YELLOW}
     };
-    char lastCardText[6][24] = {};
+    char lastCardText[7][24] = {};
 
     void drawFlightValue(uint8_t index, const char* value)
     {
@@ -593,13 +436,13 @@ namespace
         tft.fillScreen(ST77XX_BLACK);
         tft.setTextWrap(false);
         memset(lastCardText, 0, sizeof(lastCardText));
-        drawButton(btnViewMain, "VIEW", ST77XX_BLUE, ST77XX_WHITE, 1);
+        drawButton(btnWifiMain, "WIFI", ST77XX_BLUE, ST77XX_WHITE, 1);
         drawButton(btnTrimMain, "MENU", ST77XX_BLUE, ST77XX_WHITE, 1);
         tft.drawFastHLine(0, HEADER_H - 1, SCREEN_W, ST77XX_WHITE);
         tft.drawFastHLine(0, STATUS_Y + STATUS_H - 1, SCREEN_W, ST77XX_WHITE);
         tft.drawFastVLine(108, STATUS_Y, STATUS_H, ST77XX_WHITE);
         tft.drawFastVLine(198, STATUS_Y, STATUS_H, ST77XX_WHITE);
-        for (uint8_t i = 0; i < 6; ++i)
+        for (uint8_t i = 0; i < 7; ++i)
         {
             const FlightCard& c = flightCards[i];
             tft.drawRect(c.x, c.y, c.w, 54, ST77XX_WHITE);
@@ -658,19 +501,27 @@ void DisplayUI::update(ControllerState& state)
         handleTrimMenuTouch(state, pressed, tx, ty);
         return;
     }
-    if (currentUiState == UiState::YAW_SCREEN)
+    if (currentUiState == UiState::WIFI_SCREEN)
     {
-        if (pressed && btnBackYaw.contains(tx, ty))
+        if (pressed && btnBackWifi.contains(tx, ty))
         {
             currentUiState = UiState::MAIN_SCREEN;
             forceRedrawMain = true;
             return;
         }
-        if (now - lastUpdateTime >= 50)
+        if (pressed && !state.inputs.armEnabled && !state.radio.droneArmed)
         {
-            lastUpdateTime = now;
-            updateYawScreen(state);
+            for (uint8_t i = 0; i < TelemetryUdp::networkCount() && i < 4; ++i)
+            {
+                if (wifiRows[i].contains(tx, ty))
+                {
+                    TelemetryUdp::connectNetwork(i);
+                    drawWifiStatus(state, true);
+                    break;
+                }
+            }
         }
+        drawWifiStatus(state, false);
         return;
     }
     if (pressed && btnTrimMain.contains(tx, ty))
@@ -681,10 +532,10 @@ void DisplayUI::update(ControllerState& state)
         drawTrimMenu(state);
         return;
     }
-    if (pressed && btnViewMain.contains(tx, ty))
+    if (pressed && btnWifiMain.contains(tx, ty))
     {
-        currentUiState = UiState::YAW_SCREEN;
-        drawYawScreen(state);
+        currentUiState = UiState::WIFI_SCREEN;
+        drawWifiScreen(state);
         return;
     }
     const bool redraw = forceRedrawMain;
@@ -697,52 +548,146 @@ void DisplayUI::update(ControllerState& state)
         r.droneCurrentMilliamps != lastRadio.droneCurrentMilliamps)
         drawDronePower(r.telemetryValid, r.droneBatteryMillivolts / 1000.0f, r.droneCurrentMilliamps / 1000.0f);
     if (redraw || r.linkActive != lastRadio.linkActive ||
-        r.linkQualityPercent != lastRadio.linkQualityPercent ||
+        r.ackSuccessPercent != lastRadio.ackSuccessPercent ||
+        r.linkStatsValid != lastRadio.linkStatsValid ||
+        r.retriesLastSecond != lastRadio.retriesLastSecond ||
+        r.radioPowerLevel != lastRadio.radioPowerLevel ||
         r.telemetryValid != lastRadio.telemetryValid || r.tuneTelemetryValid != lastRadio.tuneTelemetryValid)
     {
-        drawLinkIndicator(r.linkActive, r.linkQualityPercent, r.signalBars);
+        drawLinkIndicator(r.linkActive, r.linkStatsValid, r.ackSuccessPercent,
+                          r.retriesLastSecond, r.radioPowerLevel);
 
     }
-    if (redraw || r.telemetryValid != lastRadio.telemetryValid ||
-        r.gpsUiFlags != lastRadio.gpsUiFlags || r.gpsSatellitesView != lastRadio.gpsSatellitesView ||
-        r.gpsSatellitesUsed != lastRadio.gpsSatellitesUsed)
+    // SAT/FIX belongs to the frequent UIT4 status snapshot. Native GPS
+    // position/time/accuracy packets retain their own TTL for UDP consumers.
+    const uint32_t displayGpsAge = uint32_t(now - r.lastTelemetryTimeMs);
+    const bool displayGpsFresh =
+        (r.telemetryValid || r.lastTelemetryTimeMs != 0) && displayGpsAge < 1000U;
+    const bool displayGpsStale = displayGpsFresh && displayGpsAge >= 300U;
+    const uint16_t displayGpsFlags = displayGpsFresh ? r.gpsUiFlags : 0;
+    const uint8_t displayGpsUsed = displayGpsFresh ? r.gpsSatellitesUsed : 0;
+    const uint8_t displayGpsView = displayGpsFresh ? r.gpsSatellitesView : 0;
+    static uint16_t previousGpsFlags = 0;
+    static bool previousGpsFresh = false;
+    static bool previousGpsStale = false;
+    static uint8_t previousGpsUsed = 0, previousGpsView = 0;
+    if (redraw || displayGpsFlags != previousGpsFlags ||
+    displayGpsFresh != previousGpsFresh ||
+    displayGpsStale != previousGpsStale ||
+    displayGpsUsed != previousGpsUsed || displayGpsView != previousGpsView)
     {
+        previousGpsFlags=displayGpsFlags; previousGpsFresh=displayGpsFresh;
+        previousGpsStale=displayGpsStale;
+        previousGpsUsed=displayGpsUsed; previousGpsView=displayGpsView;
         char status[24], seen[5], used[5];
         uint16_t color = ST77XX_YELLOW;
-        if (!r.telemetryValid) { snprintf(status, sizeof(status), "NO DATA"); color = ST77XX_RED; }
-        else if (!(r.gpsUiFlags & RcProtocol::GPS_LINK)) { snprintf(status, sizeof(status), "GPS LOST"); color = ST77XX_RED; }
+        if (!displayGpsFresh) { snprintf(status, sizeof(status), "NO DATA"); color = ST77XX_RED; }
+        else if (!(displayGpsFlags & RcProtocol::GPS_LINK)) { snprintf(status, sizeof(status), "GPS LOST"); color = ST77XX_RED; }
         else {
-            if (r.gpsUiFlags & RcProtocol::GPS_VIEW) snprintf(seen, sizeof(seen), "%u", r.gpsSatellitesView);
+            if (displayGpsFlags & RcProtocol::GPS_VIEW) snprintf(seen, sizeof(seen), "%u", displayGpsView);
             else snprintf(seen, sizeof(seen), "--");
-            if (r.gpsUiFlags & RcProtocol::GPS_USED) snprintf(used, sizeof(used), "%u", r.gpsSatellitesUsed);
+            if (displayGpsFlags & RcProtocol::GPS_USED) snprintf(used, sizeof(used), "%u", displayGpsUsed);
             else snprintf(used, sizeof(used), "--");
-            const bool fixed = (r.gpsUiFlags & RcProtocol::GPS_FIX) != 0;
-            snprintf(status, sizeof(status), "SAT %s/%s %s", seen, used, fixed ? "FIX" : "WAIT");
-            if (fixed) color = ST77XX_GREEN;
+            const bool fixed = (displayGpsFlags & RcProtocol::GPS_FIX) != 0;
+            snprintf(status, sizeof(status), "SAT %s/%s %s", used, seen, fixed ? "FIX" : "WAIT");
+            if (fixed && !displayGpsStale) color = ST77XX_GREEN;
         }
         // Erase the whole old string (including FIX -> WAIT and digit changes).
-        tft.fillRect(88, 18, 120, 13, ST77XX_BLACK);
+        tft.fillRect(88, 11, 120, 11, ST77XX_BLACK);
         tft.setTextColor(color, ST77XX_BLACK);
-        drawCenteredText(status, 88, 20, 120, 1);
+        drawCenteredText(status, 88, 13, 120, 1);
     }
+    // HOME_TFT_BEGIN: UI ownership only. Tune/debug packets must never keep
+    // this indicator fresh or resurrect READY after radio telemetry expires.
+    const uint8_t displayOriginState = uint8_t((r.uiSensorFlags & RcProtocol::UI_ORIGIN_STATE_MASK) >>
+        RcProtocol::UI_ORIGIN_STATE_SHIFT);
+    const uint8_t displayOriginProgress = uint8_t((r.uiSensorFlags & RcProtocol::UI_ORIGIN_PROGRESS_MASK) >>
+        RcProtocol::UI_ORIGIN_PROGRESS_SHIFT);
+    const bool displayOriginValid = TelemetryStatus::uiFresh(r, now) &&
+        (r.uiSensorFlags & RcProtocol::UI_ORIGIN_PRESENT) &&
+        displayOriginState <= RcProtocol::UI_ORIGIN_READY && displayOriginProgress <= 100 &&
+        (displayOriginState != RcProtocol::UI_ORIGIN_READY || displayOriginProgress == 100);
+    static bool previousOriginValid = false;
+    static uint8_t previousOriginState = 0, previousOriginProgress = 0;
+    if (redraw || displayOriginValid != previousOriginValid ||
+        (displayOriginValid && (displayOriginState != previousOriginState ||
+         displayOriginProgress != previousOriginProgress)))
+    {
+        previousOriginValid = displayOriginValid;
+        previousOriginState = displayOriginState;
+        previousOriginProgress = displayOriginProgress;
+        char homeStatus[20];
+        uint16_t homeColor = ST77XX_YELLOW;
+        if (!displayOriginValid) { snprintf(homeStatus, sizeof(homeStatus), "HOME --"); homeColor = ST77XX_RED; }
+        else if (displayOriginState == RcProtocol::UI_ORIGIN_READY) {
+            snprintf(homeStatus, sizeof(homeStatus), "HOME READY"); homeColor = ST77XX_GREEN;
+        }
+        else if (displayOriginState == RcProtocol::UI_ORIGIN_COLLECT)
+            snprintf(homeStatus, sizeof(homeStatus), "HOME %u%%", displayOriginProgress);
+        else snprintf(homeStatus, sizeof(homeStatus), "HOME WAIT");
+        tft.fillRect(88, 22, 120, 11, ST77XX_BLACK);
+        tft.setTextColor(homeColor, ST77XX_BLACK);
+        drawCenteredText(homeStatus, 88, 24, 120, 1);
+    }
+    // HOME_TFT_END
     if (redraw || state.inputs.batteryPercent != lastInputs.batteryPercent ||
         lroundf(state.inputs.batteryVoltage * 100) != lroundf(lastInputs.batteryVoltage * 100))
         drawBatteryStatus(state.inputs.batteryPercent, state.inputs.batteryVoltage);
     // These two labels retain their original meaning: pilot switch selections.
     if (redraw || state.inputs.armEnabled != lastInputs.armEnabled) drawArmStatus(state.inputs.armEnabled);
-    if (redraw || state.inputs.flightMode != lastInputs.flightMode) drawModeStatus(state.inputs.flightMode);
+    const bool posActive=TelemetryStatus::imuFresh(r,now)&&(r.imuTelemetry.statusFlags&RcProtocol::STATE_POS_HOLD);
+    static bool lastPosActive=false;
+    if (redraw || state.inputs.flightMode != lastInputs.flightMode || posActive!=lastPosActive)
+        drawModeStatus(state.inputs.flightMode,posActive);
+    lastPosActive=posActive;
 
     char text[24];
-    if (r.telemetryValid && isfinite(r.droneAltitudeEstimateCm)) snprintf(text, sizeof(text), "%.0f", r.droneAltitudeEstimateCm);
+    if (TelemetryStatus::uiFresh(r,now) && isfinite(r.droneAltitudeEstimateCm)) snprintf(text, sizeof(text), "%.0f", r.droneAltitudeEstimateCm);
     else snprintf(text, sizeof(text), "--");
     drawFlightValue(0, text);
-    if (r.telemetryValid && isfinite(r.droneVerticalVelocityCms)) snprintf(text, sizeof(text), "%+.1f", r.droneVerticalVelocityCms);
+    if (TelemetryStatus::uiFresh(r,now) && isfinite(r.droneVerticalVelocityCms)) snprintf(text, sizeof(text), "%+.1f", r.droneVerticalVelocityCms);
     else snprintf(text, sizeof(text), "--");
     drawFlightValue(1, text);
-    if (r.tuneTelemetryValid && isfinite(r.droneVelocityXCms) && isfinite(r.droneVelocityYCms))
-        snprintf(text, sizeof(text), "%.1f", hypotf(r.droneVelocityXCms, r.droneVelocityYCms));
-    else snprintf(text, sizeof(text), "NO VXY");
-    drawFlightValue(2, text);
+    static bool useGpsSpeed=false, speedSelectionInitialized=false;
+    const float speed=TelemetryStatus::horizontalSpeedCms(r,now,useGpsSpeed,speedSelectionInitialized);
+    if (isfinite(speed)) snprintf(text,sizeof(text),"%.1f",speed);
+    else snprintf(text,sizeof(text),"--");
+    drawFlightValue(2,text);
+    // Label only; both sources remain cm/s. Redraw when source changes.
+    static uint8_t lastSpeedSource=255;
+    const uint16_t speedFlags=TelemetryStatus::motionFlags(r,now);
+    const bool predicted=(speedFlags&RcProtocol::MOTION_PREDICTED)!=0;
+    const bool mixed=(speedFlags&(RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_SOURCE_GPS))==
+        (RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_SOURCE_GPS);
+    const uint8_t source=speedSelectionInitialized ? (predicted?3:(mixed?4:(useGpsSpeed?2:1))) : 0;
+    if (redraw || source!=lastSpeedSource) {
+        const FlightCard& c=flightCards[2];
+        tft.fillRect(c.x+2,c.y+2,c.w-4,14,ST77XX_BLACK);
+        tft.setTextColor(c.color,ST77XX_BLACK);
+        drawCenteredText(source==4 ? "VXY - KF MIX" : source==2 ? "VXY - KF GPS" : (source==3 ? "VXY - KF PRED" :
+            (source==1 ? "VXY - KF FLOW" : "VXY - NO SOURCE")),
+            c.x,c.y+5,c.w,1);
+        lastSpeedSource=source;
+    }
+    const float distance=TelemetryStatus::distanceFromStartM(r,now);
+    if(isfinite(distance))snprintf(text,sizeof(text),"%.1f",distance);
+    else snprintf(text,sizeof(text),"--");
+    drawFlightValue(6,text);
+    static uint16_t lastDistanceLabel=0xFFFFU;
+    const uint16_t motionFlags=TelemetryStatus::motionFlags(r,now);
+    const uint16_t distanceLabel=motionFlags&(RcProtocol::MOTION_SOURCE_GPS|RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_LOCAL_REFERENCE|RcProtocol::MOTION_PREDICTED);
+    if(redraw||distanceLabel!=lastDistanceLabel) {
+        lastDistanceLabel=distanceLabel;
+        const FlightCard& c=flightCards[6];
+        char label[20];
+        snprintf(label,sizeof(label),"D %s - %s",(motionFlags&RcProtocol::MOTION_LOCAL_REFERENCE)?"LOCAL":"START",
+            (motionFlags&RcProtocol::MOTION_PREDICTED)?"PRED":
+            ((motionFlags&(RcProtocol::MOTION_SOURCE_GPS|RcProtocol::MOTION_SOURCE_FLOW))==
+             (RcProtocol::MOTION_SOURCE_GPS|RcProtocol::MOTION_SOURCE_FLOW))?"MIX":
+            (motionFlags&RcProtocol::MOTION_SOURCE_GPS)?"GPS":((motionFlags&RcProtocol::MOTION_SOURCE_FLOW)?"FLOW":"--"));
+        tft.fillRect(c.x+2,c.y+2,c.w-4,14,ST77XX_BLACK);
+        tft.setTextColor(c.color,ST77XX_BLACK);drawCenteredText(label,c.x,c.y+5,c.w,1);
+    }
     snprintf(text, sizeof(text), "%+.1f", state.command.yawRateDps10 / 10.0f);
     drawFlightValue(3, text);
     snprintf(text, sizeof(text), "%+.2f", state.command.pitchAngleCd / 100.0f);

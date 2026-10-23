@@ -205,4 +205,5 @@
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/libraries/WebServer/src/Uri.h \
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/libraries/WebServer/src/detail/RequestHandler.h \
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/libraries/Preferences/src/Preferences.h \
- include/WebTuning.h include/ControllerState.h include/RcProtocol.h
+ include/WebTuning.h include/ControllerState.h include/RcProtocol.h \
+ include/TelemetryUdp.h

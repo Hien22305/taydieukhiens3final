@@ -225,33 +225,4 @@ void Gimbal::update(GimbalState& state)
 
     state.gimbal2Y.output =
         g2FilterY.update(state.gimbal2Y.average);
-    // =====================================================
-    // TELEPLOT DEBUG - chỉ in 20 Hz để không spam Serial
-    // =====================================================
-    static uint32_t lastTeleplotMs = 0;
-    const uint32_t nowMs = millis();
-
-    if (nowMs - lastTeleplotMs >= 50)
-    {
-        lastTeleplotMs = nowMs;
-
-        Serial.printf(
-            ">g1x_adc:%d\n"
-            ">g1y_adc:%d\n"
-            ">g2x_adc:%d\n"
-            ">g2y_adc:%d\n"
-            ">g1x_out:%d\n"
-            ">g1y_out:%d\n"
-            ">g2x_out:%d\n"
-            ">g2y_out:%d\n",
-            state.gimbal1X.average,
-            state.gimbal1Y.average,
-            state.gimbal2X.average,
-            state.gimbal2Y.average,
-            state.gimbal1X.output,
-            state.gimbal1Y.output,
-            state.gimbal2X.output,
-            state.gimbal2Y.output
-        );
-    }
 }

@@ -69,6 +69,7 @@ void loop()
         controllerState.command,
         controllerState.imuTuning,
         controllerState.positionTuning,
+        controllerState.altitudeTuning,
         controllerState.inputs,
         controllerState.radio
     );

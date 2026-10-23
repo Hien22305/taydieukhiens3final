@@ -124,8 +124,46 @@ namespace
 
     void clearTelemetry(RadioState& state)
     {
+        state.positionDebugTelemetry=RcProtocol::PositionDebugSnapshot{};
+        state.positionDebugTelemetryValid=state.positionTuneFromDebug=false;
+        state.lastPositionDebugTelemetryMs=0;
+        state.positionDebugPendingValid=false;state.positionDebugPendingMask=0;
+        state.positionDebugPendingId=state.positionDebugSnapshotId=state.positionDebugSourceAgeMs=0;
+        state.positionDebugPendingStartMs=0;
+        state.positionDebugPartsReceived=state.positionDebugSnapshotsCompleted=0;
+        state.positionDebugIncompleteSnapshots=state.positionDebugExpiredSnapshots=0;
+        memset(state.positionDebugPendingBytes,0,sizeof(state.positionDebugPendingBytes));
+        state.navigationTelemetry=RcProtocol::NavigationTelemetryPacket{};
+        state.navigationTelemetryValid=false; state.lastNavigationTelemetryMs=0;
+        state.positionTuneTelemetry=RcProtocol::PositionTuneTelemetryPacket{};
+        state.positionTuneTelemetryValid=false;state.lastPositionTuneTelemetryMs=0;
+        state.gpsDiagnosticTelemetry=RcProtocol::GpsDiagnosticTelemetryPacket{};
+        state.gpsDiagnosticTelemetryValid=false;state.lastGpsDiagnosticTelemetryMs=0;
         state.telemetryValid = false;
         state.tuneTelemetryValid = false;
+        state.imuTelemetry = RcProtocol::TuneTelemetryPacket{};
+        for (uint8_t k=0;k<RadioState::IMU_HISTORY_SIZE;++k) {
+            state.imuHistory[k] = RcProtocol::TuneTelemetryPacket{};
+            state.imuHistoryReceivedMs[k] = 0;
+        }
+        state.imuHistoryCount = state.imuHistoryNext = 0;
+        state.pendingPowerTelemetry = RcProtocol::PowerMotorTelemetryPacket{};
+        state.powerTelemetry = RcProtocol::PowerMotorTelemetryPacket{};
+        state.powerImuTelemetry = RcProtocol::TuneTelemetryPacket{};
+        state.pendingPowerValid = state.powerTelemetryValid = false;
+        state.pendingPowerReceivedMs = state.lastPowerTelemetryTimeMs = state.powerImuReceivedMs = 0;
+        state.gpsExtendedTelemetry=RcProtocol::GpsExtendedTelemetryPacket{};
+        state.gpsExtendedValid=false;state.gpsExtendedReceivedMs=0;
+        state.gpsTimeTelemetry = RcProtocol::GpsTimeTelemetryPacket{};
+        state.pendingGpsExtendedTelemetry=RcProtocol::GpsExtendedTelemetryPacket{};
+        state.pendingGpsExtendedValid=false;state.pendingGpsExtendedReceivedMs=0;
+        state.pendingGpsTelemetry = RcProtocol::GpsTelemetryPacket{};
+        state.pendingGpsTimeTelemetry = RcProtocol::GpsTimeTelemetryPacket{};
+        state.pendingGpsValid = state.pendingGpsTimeValid = false;
+        state.pendingGpsReceivedMs = state.pendingGpsTimeReceivedMs = 0;
+        state.gpsDataReceivedMs = 0;
+        state.uiSensorFlags = 0;
+        state.droneGyroYawDps = 0.0f;
         state.gpsTelemetryValid = state.magTelemetryValid = false;
         state.gpsTelemetry = RcProtocol::GpsTelemetryPacket{};
         state.magTelemetry = RcProtocol::MagTelemetryPacket{};
@@ -210,164 +248,115 @@ namespace
         state.droneAltitudeDegraded = false;
     }
 
-    bool decodeUiTelemetry(
-    const RcProtocol::UiTelemetryPacket& telemetry,
-    uint32_t now,
-    RadioState& state
-    )
+    bool decodeUiTelemetry(const RcProtocol::UiTelemetryPacket& p,
+        uint32_t now, RadioState& state)
     {
-        if (telemetry.magic != RcProtocol::UI_TELEMETRY_MAGIC)
-        {
-            return false;
-        }
-
-        state.droneBatteryMillivolts =
-            telemetry.batteryMillivolts;
-
-        state.droneCurrentMilliamps =
-            telemetry.currentMilliamps;
-
-        state.droneAltitudeEstimateCm =
-            static_cast<float>(
-                telemetry.altitudeEstimateCm10
-            ) * 0.1f;
-
-        state.droneYawDeg =
-            static_cast<float>(
-                telemetry.yawAngleCd
-            ) * 0.01f;
-
-        state.droneVerticalVelocityCms =
-            static_cast<float>(telemetry.verticalVelocityCms10) * 0.1f;
-
-        state.gpsSatellitesUsed = telemetry.gpsSatellitesUsed;
-        state.gpsSatellitesView = telemetry.gpsSatellitesView;
-        state.gpsFixType = telemetry.gpsFixType;
-        state.gpsUiFlags = telemetry.gpsFlags;
-        state.telemetrySequence =
-            telemetry.sequence;
-
-        state.lastTelemetryTimeMs =
-            now;
-
-        state.telemetryValid = true;
-
+        using namespace RcProtocol;
+        if (p.magic!=UI_TELEMETRY_MAGIC) return false;
+        state.droneBatteryMillivolts=p.batteryMillivolts;
+        state.droneCurrentMilliamps=p.currentMilliamps;
+        state.uiSensorFlags=p.flags;
+        state.droneAltitudeEstimateCm=(p.flags&UI_ALT_VALID) ? p.altitudeEstimateCm10*0.1f : NAN;
+        state.droneYawDeg=(p.flags&UI_YAW_VALID) ? p.yawAngleCd*0.01f : NAN;
+        state.droneVerticalVelocityCms=(p.flags&UI_VZ_VALID) ? p.verticalVelocityCms10*0.1f : NAN;
+        state.droneVelocityXCms=(p.flags&UI_FLOW_VALID) ? p.velocityXCms10*0.1f : NAN;
+        state.droneVelocityYCms=(p.flags&UI_FLOW_VALID) ? p.velocityYCms10*0.1f : NAN;
+        state.gpsSatellitesUsed=p.gpsSatellitesUsed;
+        state.gpsSatellitesView=p.gpsSatellitesView;
+        state.gpsFixType=p.gpsFixType;
+        state.gpsUiFlags=p.gpsFlags;
+        state.telemetrySequence=p.sequence;
+        state.lastTelemetryTimeMs=now;
+        state.telemetryValid=true;
         return true;
     }
-
-    bool decodeTuneTelemetry(
-        const RcProtocol::TuneTelemetryPacket& telemetry,
-        uint32_t now,
-        RadioState& state
-    )
-    {
-        if (telemetry.magic != RcProtocol::TUNE_TELEMETRY_MAGIC)
-        {
-            return false;
+    void commitPowerPair(uint32_t now, RadioState& state) {
+        using namespace RcProtocol;
+        if (!state.pendingPowerValid) return;
+        const auto& p=state.pendingPowerTelemetry;
+        if (uint32_t(now-state.pendingPowerReceivedMs) >= FAST_TELEMETRY_FRESH_MS) {
+            state.pendingPowerValid=false;
+            return;
         }
-
-        // 1: MTF height, 0.1 cm/count.
-        state.droneHeightCm =
-            static_cast<float>(telemetry.heightCm10) * 0.1f;
-
-        // 2-3: RAW MTF flow directly from drone, 0.1 cm/s/count.
-        state.droneRawFlowVelXAt1m = telemetry.rawFlowXAt1mCms10;
-        state.droneRawFlowVelYAt1m = telemetry.rawFlowYAt1mCms10;
-
-        // Alias cũ để UI/code cũ vẫn compile.
-        state.droneRawFlowX = telemetry.rawFlowXAt1mCms10;
-        state.droneRawFlowY = telemetry.rawFlowYAt1mCms10;
-
-        // 4-5: Fused horizontal velocity, 0.1 cm/s/count.
-        state.droneVelocityXCms =
-            static_cast<float>(telemetry.velocityXCms10) * 0.1f;
-        state.droneVelocityYCms =
-            static_cast<float>(telemetry.velocityYCms10) * 0.1f;
-
-        // 6-7: Current estimator position, 0.1 cm/count.
-        state.dronePositionXCm =
-            static_cast<float>(telemetry.positionXCm10) * 0.1f;
-        state.dronePositionYCm =
-            static_cast<float>(telemetry.positionYCm10) * 0.1f;
-
-        // 8-9: Target position, 0.1 cm/count.
-        state.droneTargetPositionXCm =
-            static_cast<float>(telemetry.targetPositionXCm10) * 0.1f;
-        state.droneTargetPositionYCm =
-            static_cast<float>(telemetry.targetPositionYCm10) * 0.1f;
-
-        // Tự tính lại position error = target - current để các UI cũ vẫn dùng được.
-        state.dronePositionErrorXCm =
-            state.droneTargetPositionXCm - state.dronePositionXCm;
-        state.dronePositionErrorYCm =
-            state.droneTargetPositionYCm - state.dronePositionYCm;
-
-        // 10-11: Target velocity, 1 cm/s/count.
-        state.droneTargetVelocityXCms =
-            static_cast<float>(telemetry.targetVelocityXCms);
-        state.droneTargetVelocityYCms =
-            static_cast<float>(telemetry.targetVelocityYCms);
-
-        // Velocity error is still useful for tuning, derive locally.
-        state.droneVelocityErrorXCms =
-            state.droneTargetVelocityXCms - state.droneVelocityXCms;
-        state.droneVelocityErrorYCms =
-            state.droneTargetVelocityYCms - state.droneVelocityYCms;
-
-        // 12-13: Position command, 0.5 degree/count.
-        state.dronePitchCommandDeg =
-            static_cast<float>(telemetry.commandedPitchDeg05) * 0.5f;
-        state.droneRollCommandDeg =
-            static_cast<float>(telemetry.commandedRollDeg05) * 0.5f;
-
-        // 14-15: Actual IMU attitude, 0.5 degree/count.
-        state.droneActualPitchDeg =
-            static_cast<float>(telemetry.actualPitchDeg05) * 0.5f;
-        state.droneActualRollDeg =
-            static_cast<float>(telemetry.actualRollDeg05) * 0.5f;
-
-        // Đồng bộ alias cũ đang dùng trong UI.
-        state.dronePitchDeg = state.droneActualPitchDeg;
-        state.droneRollDeg = state.droneActualRollDeg;
-
-        // 16-17: Sensor quality.
-        state.droneFlowQuality = telemetry.flowQuality;
-        state.droneRangeQuality = telemetry.rangeQuality;
-
-        // 18: Status flags.
-        state.droneStatusFlags = telemetry.statusFlags;
-        state.droneLaserHealthy =
-            (telemetry.statusFlags & 0x04U) != 0;
-        state.droneAltitudeHold =
-            (telemetry.statusFlags & 0x02U) != 0;
-        state.dronePositionActive =
-            (telemetry.statusFlags & 0x20U) != 0;
-        state.droneFlowFresh =
-            (telemetry.statusFlags & 0x10U) != 0;
-        state.droneYawPaused =
-            (telemetry.statusFlags & 0x40U) != 0;
-        state.droneArmed =
-            (telemetry.statusFlags & 0x80U) != 0;
-
-        // Các field không còn nằm trong gói TUNE mới.
-        state.droneVelocityRawXCms = 0.0f;
-        state.droneVelocityRawYCms = 0.0f;
-        state.droneCorrectedFlowX = 0;
-        state.droneCorrectedFlowY = 0;
-        state.droneImuAccelXCms2 = 0.0f;
-        state.droneImuAccelYCms2 = 0.0f;
-        state.droneGyroPitchDps = 0.0f;
-        state.droneGyroRollDps = 0.0f;
-        state.droneMotor1 = 0;
-        state.droneMotor2 = 0;
-        state.droneMotor3 = 0;
-        state.droneMotor4 = 0;
-
-        state.tuneTelemetrySequence = telemetry.sequence;
-        state.lastTuneTelemetryTimeMs = now;
-        state.tuneTelemetryValid = true;
-
+        for (uint8_t k=0;k<state.imuHistoryCount;++k) {
+            const auto& i=state.imuHistory[k];
+            if (i.fcMs!=p.fcMs || i.sequence!=p.imuSequence ||
+                uint32_t(now-state.imuHistoryReceivedMs[k]) >= FAST_TELEMETRY_FRESH_MS) continue;
+            // A delayed old packet must not rewind an already active row.
+            if (state.powerTelemetryValid &&
+                uint32_t(now-state.lastPowerTelemetryTimeMs)<FAST_TELEMETRY_FRESH_MS &&
+                uint32_t(p.fcMs-state.powerTelemetry.fcMs)>=0x80000000UL) {
+                state.pendingPowerValid=false;
+                return;
+            }
+            state.powerTelemetry=p;
+            state.powerImuTelemetry=i;
+            state.lastPowerTelemetryTimeMs=state.pendingPowerReceivedMs;
+            state.powerImuReceivedMs=state.imuHistoryReceivedMs[k];
+            state.powerTelemetryValid=true;
+            state.pendingPowerValid=false;
+            return;
+        }
+    }
+    bool decodeTuneTelemetry(const RcProtocol::TuneTelemetryPacket& p,
+        uint32_t now, RadioState& state)
+    {
+        using namespace RcProtocol;
+        if (p.magic!=TUNE_TELEMETRY_MAGIC) return false;
+        state.imuTelemetry=p; // UI keeps the most recent IMU values.
+        const uint8_t historyIndex=state.imuHistoryNext;
+        state.imuHistory[historyIndex]=p;
+        state.imuHistoryReceivedMs[historyIndex]=now;
+        state.imuHistoryNext=uint8_t((historyIndex+1)%RadioState::IMU_HISTORY_SIZE);
+        if (state.imuHistoryCount<RadioState::IMU_HISTORY_SIZE) ++state.imuHistoryCount;
+        commitPowerPair(now,state);
+        const bool good=p.statusFlags&STATE_IMU_VALID;
+        state.droneActualPitchDeg=good ? p.pitchCd*0.01f : NAN;
+        state.droneActualRollDeg=good ? p.rollCd*0.01f : NAN;
+        state.dronePitchDeg=state.droneActualPitchDeg;
+        state.droneRollDeg=state.droneActualRollDeg;
+        state.droneGyroRollDps=good ? p.gyroXDps10*0.1f : NAN;
+        state.droneGyroPitchDps=good ? p.gyroYDps10*0.1f : NAN;
+        state.droneGyroYawDps=good ? p.gyroZDps10*0.1f : NAN;
+        state.droneYawRateDps=state.droneGyroYawDps;
+        state.droneStatusFlags=p.statusFlags;
+        state.droneLaserHealthy=(p.statusFlags&STATE_RANGE_HEALTHY)!=0;
+        state.droneAltitudeHold=(p.statusFlags&STATE_ALT_HOLD)!=0;
+        state.dronePositionActive=(p.statusFlags&STATE_POS_HOLD)!=0;
+        state.droneFlowFresh=(p.statusFlags&STATE_FLOW_VALID)!=0;
+        state.droneYawPaused=(p.statusFlags&STATE_YAW_PAUSED)!=0;
+        state.droneArmed=(p.statusFlags&STATE_ARMED)!=0;
+        state.tuneTelemetrySequence=p.sequence;
+        state.lastTuneTelemetryTimeMs=now;
+        state.tuneTelemetryValid=true;
         return true;
+    }
+    void commitGpsPair(uint32_t now, RadioState& state) {
+        if (!state.pendingGpsValid || !state.pendingGpsTimeValid) return;
+        if (uint32_t(now-state.pendingGpsReceivedMs)>=RcProtocol::GPS_TELEMETRY_FRESH_MS ||
+            uint32_t(now-state.pendingGpsTimeReceivedMs)>=RcProtocol::GPS_TELEMETRY_FRESH_MS) return;
+        if (state.pendingGpsTelemetry.snapshotId!=state.pendingGpsTimeTelemetry.snapshotId) return;
+        // Native GPS is published atomically: position + time + extension.
+        // NMEA/no-native epochs still require only the original two packets.
+        const bool needsExtended=(state.pendingGpsTelemetry.flags &
+            (RcProtocol::GPS_NED_VELOCITY|RcProtocol::GPS_ACCURACY))!=0;
+        if (uint32_t(now-state.pendingGpsTimeReceivedMs)>=state.pendingGpsTimeTelemetry.validForMs) return;
+        if (needsExtended && (!state.pendingGpsExtendedValid ||
+            state.pendingGpsExtendedTelemetry.snapshotId!=state.pendingGpsTelemetry.snapshotId ||
+            uint32_t(now-state.pendingGpsExtendedReceivedMs)>=RcProtocol::GPS_TELEMETRY_FRESH_MS)) return;
+        state.gpsExtendedValid=needsExtended;
+        if (needsExtended) {
+            state.gpsExtendedTelemetry=state.pendingGpsExtendedTelemetry;
+            state.gpsExtendedReceivedMs=state.pendingGpsExtendedReceivedMs;
+            state.pendingGpsExtendedValid=false;
+        }
+        state.gpsTelemetry=state.pendingGpsTelemetry;
+        state.gpsTimeTelemetry=state.pendingGpsTimeTelemetry;
+        state.gpsDataReceivedMs=state.pendingGpsReceivedMs;
+        // TTL was reduced on the FC when GPT2 was queued. Anchor to its receipt.
+        state.lastGpsTelemetryTimeMs=state.pendingGpsTimeReceivedMs;
+        state.gpsTelemetryValid=true;
+        state.pendingGpsValid=state.pendingGpsTimeValid=false;
     }
 
     bool readTelemetry(uint32_t now, RadioState& state,
@@ -378,8 +367,8 @@ namespace
         const uint8_t payloadSize = radio.getDynamicPayloadSize();
         
         // Chấp nhận mọi gói tin <= 32 byte.
-        // UI = 20 bytes; Tune, GPS and MAG = 32 bytes each.
-        if (payloadSize == 0 || payloadSize > 32U)
+        // GPS44: UI/IMU/GPS/GPS_TIME/PWR1 = 32 bytes; MAG = 28 bytes.
+        if (payloadSize < sizeof(uint32_t) || payloadSize > 32U)
         {
             uint8_t dump[32] {};
             radio.read(
@@ -411,9 +400,59 @@ namespace
             return true;
         }
 
-        if (magic == RcProtocol::GPS_TELEMETRY_MAGIC && payloadSize == sizeof(RcProtocol::GpsTelemetryPacket)) {
-            memcpy(&state.gpsTelemetry, raw, sizeof(state.gpsTelemetry));
-            state.lastGpsTelemetryTimeMs = now; state.gpsTelemetryValid = true;
+        if (magic==RcProtocol::POSITION_DEBUG_MAGIC &&
+            payloadSize==sizeof(RcProtocol::PositionDebugPacket)) {
+            RcProtocol::PositionDebugPacket packet{};
+            memcpy(&packet,raw,sizeof(packet));
+            return PositionDebugTransport::accept(packet,now,state);
+        }
+        if (magic==RcProtocol::POSITION_TUNE_MAGIC &&
+            payloadSize==sizeof(RcProtocol::PositionTuneTelemetryPacket)) {
+            memcpy(&state.positionTuneTelemetry,raw,sizeof(state.positionTuneTelemetry));
+            state.lastPositionTuneTelemetryMs=now;state.positionTuneTelemetryValid=true;
+            state.positionTuneFromDebug=false;
+            // Keep separate: UI/IMU own TFT velocity and armed/fault flags.
+            return true;
+        }
+        if (magic==RcProtocol::GPS_DIAGNOSTIC_MAGIC &&
+            payloadSize==sizeof(RcProtocol::GpsDiagnosticTelemetryPacket)) {
+            memcpy(&state.gpsDiagnosticTelemetry,raw,sizeof(state.gpsDiagnosticTelemetry));
+            state.lastGpsDiagnosticTelemetryMs=now;state.gpsDiagnosticTelemetryValid=true;
+            return true;
+        }
+        if (magic==RcProtocol::GPS_EXTENDED_MAGIC && payloadSize==sizeof(RcProtocol::GpsExtendedTelemetryPacket)) {
+            memcpy(&state.pendingGpsExtendedTelemetry,raw,sizeof(state.pendingGpsExtendedTelemetry));
+            state.pendingGpsExtendedReceivedMs=now;state.pendingGpsExtendedValid=true;
+            commitGpsPair(now,state);
+            return true;
+        }
+        if (magic==RcProtocol::GPS_TELEMETRY_MAGIC && payloadSize==sizeof(RcProtocol::GpsTelemetryPacket)) {
+            memcpy(&state.pendingGpsTelemetry,raw,sizeof(state.pendingGpsTelemetry));
+            state.pendingGpsReceivedMs=now; state.pendingGpsValid=true;
+            commitGpsPair(now,state);
+            return true;
+        }
+        if (magic==RcProtocol::GPS_TIME_TELEMETRY_MAGIC && payloadSize==sizeof(RcProtocol::GpsTimeTelemetryPacket)) {
+            memcpy(&state.pendingGpsTimeTelemetry,raw,sizeof(state.pendingGpsTimeTelemetry));
+            state.pendingGpsTimeReceivedMs=now; state.pendingGpsTimeValid=true;
+            commitGpsPair(now,state);
+            return true;
+        }
+        if (magic==RcProtocol::POWER_MOTOR_TELEMETRY_MAGIC &&
+            payloadSize==sizeof(RcProtocol::PowerMotorTelemetryPacket)) {
+            memcpy(&state.pendingPowerTelemetry,raw,sizeof(state.pendingPowerTelemetry));
+            state.pendingPowerReceivedMs=now;
+            state.pendingPowerValid=true;
+            commitPowerPair(now,state);
+            return true;
+        }
+        if(magic==RcProtocol::NAV_TELEMETRY_MAGIC && payloadSize==sizeof(RcProtocol::NavigationTelemetryPacket)) {
+            RcProtocol::NavigationTelemetryPacket p{};
+            memcpy(&p,raw,sizeof(p));
+            if(p.originProgress>100 || p.magneticHeadingCd>=36000 || p.trueHeadingCd>=36000 ||
+                (p.flags & uint16_t(~255U))) return false;
+            state.navigationTelemetry=p;state.lastNavigationTelemetryMs=now;
+            state.navigationTelemetryValid=true;
             return true;
         }
         if (magic == RcProtocol::MAG_TELEMETRY_MAGIC && payloadSize == sizeof(RcProtocol::MagTelemetryPacket)) {
@@ -617,19 +656,32 @@ void RadioLink::update(
     windowRetrySum += state.lastArc;
     updateLinkQuality(now, state);
 
+    if (state.positionDebugTelemetryValid && !TelemetryStatus::positionDebugAvailable(state,now))
+        state.positionDebugTelemetryValid=false;
+    if (state.positionDebugPendingValid &&
+        uint32_t(now-state.positionDebugPendingStartMs)>=RcProtocol::POSITION_DEBUG_TRANSFER_MS) {
+        const uint8_t completeMask=uint8_t((1U<<RcProtocol::POSITION_DEBUG_PART_COUNT)-1U);
+        if (state.positionDebugPendingMask && state.positionDebugPendingMask!=completeMask)
+            ++state.positionDebugIncompleteSnapshots;
+        state.positionDebugPendingValid=false;state.positionDebugPendingMask=0;
+    }
+    if (state.powerTelemetryValid &&
+        uint32_t(now-state.lastPowerTelemetryTimeMs)>=RcProtocol::FAST_TELEMETRY_FRESH_MS)
+        state.powerTelemetryValid=false;
+
     if (state.gpsTelemetryValid && uint32_t(now - state.lastGpsTelemetryTimeMs) > 1000)
         state.gpsTelemetryValid = false;
-    if (state.magTelemetryValid && uint32_t(now - state.lastMagTelemetryTimeMs) > 1000)
+    if (state.magTelemetryValid && uint32_t(now - state.lastMagTelemetryTimeMs) >= RcProtocol::FAST_TELEMETRY_FRESH_MS)
         state.magTelemetryValid = false;
 
-    if (state.telemetryValid && now - state.lastTelemetryTimeMs > 1000)
+    if (state.telemetryValid && now - state.lastTelemetryTimeMs >= RcProtocol::FAST_TELEMETRY_FRESH_MS)
     {
         state.telemetryValid = false;
     }
 
     if (
         state.tuneTelemetryValid &&
-        now - state.lastTuneTelemetryTimeMs > 1000
+        now - state.lastTuneTelemetryTimeMs >= RcProtocol::FAST_TELEMETRY_FRESH_MS
     )
     {
         state.tuneTelemetryValid = false;
