@@ -93,6 +93,11 @@ struct RadioState
     RcProtocol::PosFusionFast posFusionFast{};
     RcProtocol::PosFusionGps posFusionGps{};
     RcProtocol::PosFusionDiag posFusionDiag{};
+    RcProtocol::AltitudeFusionDebug altitudeFusionDebug{};
+    CompactStage altitudeFusionPending;
+    bool altitudeFusionDebugValid=false;
+    uint32_t altitudeFusionCaptureLocalMs=0;
+    uint16_t altitudeFusionSnapshotId=0;
     CompactStage posFusionPending;
     RcProtocol::PosGpsCoordinates posGpsCoordinates{};
     CompactStage posGpsCoordinatesPending;
@@ -414,6 +419,51 @@ inline bool accept(const RcProtocol::PositionDebugPacket& packet, uint32_t now,
     state.positionTuneTelemetryValid = true;
     state.positionTuneFromDebug = true;
     state.lastPositionTuneTelemetryMs = now;
+    return true;
+}
+}
+
+// Debug transport has no TFT/control ownership. Commit only a complete event.
+namespace AltitudeFusionTransport {
+inline bool accept(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,RadioState& r){
+    using namespace RcProtocol;
+    if(p.magic!=ALT_FUSION_DEBUG_MAGIC||p.part>=ALT_FUSION_DEBUG_PARTS||
+       uint32_t(p.age8Ms)*8>=ALT_FUSION_DEBUG_FRESH_MS)return false;
+    const bool fresh=r.altitudeFusionDebugValid&&
+        uint32_t(now-r.altitudeFusionCaptureLocalMs)<ALT_FUSION_DEBUG_FRESH_MS;
+    if(fresh&&p.snapshotId==r.altitudeFusionSnapshotId)return true; // no TTL refresh
+    if(fresh&&int16_t(p.snapshotId-r.altitudeFusionSnapshotId)<0)return false;
+    auto& b=r.altitudeFusionPending;
+    if(!b.active||uint32_t(now-b.startMs)>=ALT_FUSION_DEBUG_TRANSFER_MS||p.snapshotId!=b.id){
+        if(b.active&&uint32_t(now-b.startMs)<ALT_FUSION_DEBUG_TRANSFER_MS&&
+           int16_t(p.snapshotId-b.id)<0)return false;
+        b=RadioState::CompactStage{};b.active=true;b.id=p.snapshotId;b.startMs=now;
+        b.captureMs=now-uint32_t(p.age8Ms)*8;
+    }
+    const uint32_t capture=now-uint32_t(p.age8Ms)*8;
+    if(int32_t(capture-b.captureMs)<0)b.captureMs=capture;
+    const uint8_t bit=uint8_t(1U<<p.part);
+    const unsigned offset=unsigned(p.part)*COMPACT_PART_BYTES;
+    if(b.mask&bit)return memcmp(b.bytes+offset,p.payload,COMPACT_PART_BYTES)==0;
+    memcpy(b.bytes+offset,p.payload,COMPACT_PART_BYTES);b.mask|=bit;
+    if(b.mask!=15)return true;
+    AltitudeFusionDebug value;memcpy(&value,b.bytes,sizeof(value));b.active=false;
+    if(uint32_t(now-b.captureMs)>=ALT_FUSION_DEBUG_FRESH_MS||!value.sequence||
+       value.predictionValid>1||(value.status&15)>6||
+       (value.status>>4)<1||(value.status>>4)>4||
+       int32_t(value.coreUs-value.sampleUs)<0||uint32_t(value.coreUs-value.sampleUs)>30000)return false;
+    for(unsigned i=0;i<3;++i)
+        if(!isfinite(value.before[i])||!isfinite(value.after[i])||!isfinite(value.gain[i]))return false;
+    for(float v:value.delayedOutput)if(!isfinite(v))return false;
+    if(!isfinite(value.variance[0])||value.variance[0]<=0||
+       !isfinite(value.variance[1])||value.variance[1]<=0||
+       (!isnan(value.variance[2])&&(!isfinite(value.variance[2])||value.variance[2]<=0))||
+       !isfinite(value.measurementM)||!isfinite(value.innovationM)||isnan(value.testRatio)||
+       value.testRatio<0)return false;
+    if(value.predictionValid&&(!isfinite(value.accelerationZ)||!isfinite(value.accelBiasZ)))return false;
+    if(fresh&&int32_t(value.sequence-r.altitudeFusionDebug.sequence)<=0)return false;
+    r.altitudeFusionDebug=value;r.altitudeFusionDebugValid=true;
+    r.altitudeFusionCaptureLocalMs=b.captureMs;r.altitudeFusionSnapshotId=p.snapshotId;
     return true;
 }
 }

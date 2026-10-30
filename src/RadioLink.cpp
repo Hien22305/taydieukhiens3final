@@ -290,6 +290,9 @@ namespace
 
     void clearTelemetry(RadioState& state)
     {
+        state.altitudeFusionDebugValid=false;state.altitudeFusionCaptureLocalMs=0;
+        state.altitudeFusionSnapshotId=0;
+        state.altitudeFusionPending=RadioState::CompactStage{};
         state.posFusionFastValid=state.posFusionGpsValid=state.posFusionDiagValid=state.posFusionAppliedValid=false;
         state.posFusionPending=RadioState::CompactStage{};
         state.posGpsCoordinatesValid=false;state.posGpsCoordinatesLocalMs=0;
@@ -642,6 +645,10 @@ namespace
             RcProtocol::GpsRawFragment packet;memcpy(&packet,raw,sizeof(packet));
             return RawTelemetryTransport::accept(packet,now,state);
         }
+        if(magic==RcProtocol::ALT_FUSION_DEBUG_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)){
+            RcProtocol::CompactTelemetryFragment packet;memcpy(&packet,raw,sizeof(packet));
+            return AltitudeFusionTransport::accept(packet,now,state);
+        }
         if(magic==RcProtocol::ALT_TUNE_MAGIC&&payloadSize==sizeof(RcProtocol::AltTunePacket)){
             RcProtocol::AltTunePacket packet;memcpy(&packet,raw,sizeof(packet));
             if(packet.flags&uint16_t(~15U))return false;
@@ -904,7 +911,7 @@ void RadioLink::update(
 {
     if (!state.initialized) return;
 
-    const uint32_t now = millis();
+    uint32_t now = millis();
     if (now - state.lastSendTimeMs < AppConfig::RADIO_SEND_INTERVAL_MS) return;
     if (uint32_t(now - powerLastAckMs) >= POWER_ACK_GAP_MS)
     {
@@ -951,10 +958,16 @@ void RadioLink::update(
         state.lastSendOk = sendRcPacket(command, imuTuning, inputs, state);
     }
 
-    if (state.lastSendOk)
-    {
-        readTelemetry(now,state,positionTuning,imuTuning,altitudeTuning);
-    }
+    // A previous ACK can still be pending if the latest TX failed. Drain
+    // the three-deep RX FIFO and never stamp it with the pre-TX time.
+    for(uint8_t n=0;n<3&&radio.available();++n)
+        readTelemetry(millis(),state,positionTuning,imuTuning,altitudeTuning);
+
+    // readTelemetry stamps receipt AFTER blocking TX. Every subsequent age
+    // check must use a time at least as recent as those receipt timestamps.
+    // Reusing the pre-TX time underflows unsigned ages and expires fresh UI,
+    // IMU, ALT and other telemetry immediately.
+    now = millis();
 
     state.lastArc = constrain(radio.getARC(), static_cast<uint8_t>(0), MAX_RETRY_COUNT);
     updateLinkDisplayStatistics(millis(), state.lastSendOk, state.lastArc, state);

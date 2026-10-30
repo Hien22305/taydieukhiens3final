@@ -11,7 +11,7 @@ namespace AppConfig
 
     constexpr uint8_t RADIO_ADDRESS[6] = {'D','R','N','0','1','\0'};
 
-    constexpr int16_t MAX_VERTICAL_VELOCITY_CMS = 100;
+    constexpr int16_t MAX_VERTICAL_VELOCITY_CMS = 200;
     constexpr int16_t MAX_ROLL_ANGLE_CD = 1500;
     constexpr int16_t MAX_PITCH_ANGLE_CD = 1500;
     constexpr int16_t MAX_YAW_RATE_DPS10 = 1200;
