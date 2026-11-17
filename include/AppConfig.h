@@ -6,7 +6,7 @@ namespace AppConfig
 {
     constexpr uint8_t ADC_AVERAGE_SAMPLES = 16;
     constexpr uint16_t ADC_SAMPLE_DELAY_US = 50;
-    constexpr uint32_t RADIO_SEND_INTERVAL_MS = 10; // 100 Hz RC transmit target
+    constexpr uint32_t RADIO_SEND_INTERVAL_MS = 5; // 200 Hz RC transmit target
     constexpr uint8_t RADIO_CHANNEL = 76;
 
     constexpr uint8_t RADIO_ADDRESS[6] = {'D','R','N','0','1','\0'};

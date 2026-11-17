@@ -74,7 +74,7 @@ struct PositionTuningState
 struct RadioState
 {
     struct CompactStage {
-        uint8_t bytes[96]{};uint16_t id=0;uint8_t mask=0;
+        uint8_t bytes[120]{};uint16_t id=0;uint8_t mask=0;
         uint32_t startMs=0,captureMs=0;bool active=false;
     };
     RcProtocol::MotionTelemetryPacket motion{};
@@ -93,6 +93,10 @@ struct RadioState
     RcProtocol::PosFusionFast posFusionFast{};
     RcProtocol::PosFusionGps posFusionGps{};
     RcProtocol::PosFusionDiag posFusionDiag{};
+    RcProtocol::BaroSurveySnapshot baroSurvey{};
+    CompactStage baroSurveyPending;
+    bool baroSurveyValid=false;
+    uint32_t baroSurveyLocalMs=0;
     RcProtocol::AltitudeFusionDebug altitudeFusionDebug{};
     CompactStage altitudeFusionPending;
     bool altitudeFusionDebugValid=false;
@@ -102,7 +106,7 @@ struct RadioState
     RcProtocol::PosGpsCoordinates posGpsCoordinates{};
     CompactStage posGpsCoordinatesPending;
     bool posGpsCoordinatesValid=false;
-    uint32_t posGpsCoordinatesLocalMs=0;
+    uint32_t posGpsCoordinatesLocalMs=0,posGpsDiagnosticsLocalMs=0;
     bool posFusionFastValid=false,posFusionGpsValid=false,posFusionDiagValid=false;
     uint32_t posFusionFastLocalMs=0,posFusionGpsLocalMs=0,posFusionDiagLocalMs=0;
     uint16_t posFusionFastId=0;
@@ -425,8 +429,34 @@ inline bool accept(const RcProtocol::PositionDebugPacket& packet, uint32_t now,
 
 // Debug transport has no TFT/control ownership. Commit only a complete event.
 namespace AltitudeFusionTransport {
+
+inline bool acceptSurvey(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,RadioState& r){
+    using namespace RcProtocol;
+    const uint8_t part=p.part&0x7fU;
+    if(part>=BARO_SURVEY_PARTS||uint32_t(p.age8Ms)*8>=BARO_SURVEY_TTL_MS)return false;
+    auto& b=r.baroSurveyPending;
+    if(r.baroSurveyValid&&uint32_t(now-r.baroSurveyLocalMs)<BARO_SURVEY_TTL_MS&&
+       int16_t(p.snapshotId-uint16_t(r.baroSurvey.sequence))<=0)return false;
+    if(!b.active||uint32_t(now-b.startMs)>=BARO_SURVEY_TTL_MS||b.id!=p.snapshotId){
+        if(b.active&&uint32_t(now-b.startMs)<BARO_SURVEY_TTL_MS&&int16_t(p.snapshotId-b.id)<0)return false;
+        b=RadioState::CompactStage{};b.active=true;b.id=p.snapshotId;b.startMs=now;b.captureMs=now-uint32_t(p.age8Ms)*8;
+    }
+    const uint32_t capture=now-uint32_t(p.age8Ms)*8;
+    if(int32_t(capture-b.captureMs)<0)b.captureMs=capture;
+    const uint8_t bit=uint8_t(1U<<part);const unsigned offset=24U*part;
+    if(b.mask&bit)return memcmp(b.bytes+offset,p.payload,24)==0;
+    memcpy(b.bytes+offset,p.payload,24);b.mask|=bit;
+    if(b.mask!=7)return true;
+    BaroSurveySnapshot v;memcpy(&v,b.bytes,sizeof(v));b.active=false;
+    if(uint32_t(now-b.captureMs)>=BARO_SURVEY_TTL_MS||!v.sequence||uint16_t(v.sequence)!=p.snapshotId||
+       !isfinite(v.pressureHpa)||v.pressureHpa<300||v.pressureHpa>1200||
+       !isfinite(v.groundHpa)||v.groundHpa<300||v.groundHpa>1200||(v.flags&~2047U)||v.phase>2)return false;
+    r.baroSurvey=v;r.baroSurveyValid=true;r.baroSurveyLocalMs=b.captureMs;return true;
+}
+
 inline bool accept(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,RadioState& r){
     using namespace RcProtocol;
+    if(p.magic==ALT_FUSION_DEBUG_MAGIC&&(p.part&0x80U))return acceptSurvey(p,now,r);
     if(p.magic!=ALT_FUSION_DEBUG_MAGIC||p.part>=ALT_FUSION_DEBUG_PARTS||
        uint32_t(p.age8Ms)*8>=ALT_FUSION_DEBUG_FRESH_MS)return false;
     const bool fresh=r.altitudeFusionDebugValid&&
@@ -446,10 +476,11 @@ inline bool accept(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,Ra
     const unsigned offset=unsigned(p.part)*COMPACT_PART_BYTES;
     if(b.mask&bit)return memcmp(b.bytes+offset,p.payload,COMPACT_PART_BYTES)==0;
     memcpy(b.bytes+offset,p.payload,COMPACT_PART_BYTES);b.mask|=bit;
-    if(b.mask!=15)return true;
+    if(b.mask!=uint8_t((1U<<ALT_FUSION_DEBUG_PARTS)-1U))return true;
     AltitudeFusionDebug value;memcpy(&value,b.bytes,sizeof(value));b.active=false;
     if(uint32_t(now-b.captureMs)>=ALT_FUSION_DEBUG_FRESH_MS||!value.sequence||
-       value.predictionValid>1||(value.status&15)>6||
+       value.predictionValid>1||value.posState>4||(value.zSourceFlags&~31U)||
+       uint32_t(value.motionCaptureMs-value.captureMs)>=60U||(value.status&15)>6||
        (value.status>>4)<1||(value.status>>4)>4||
        int32_t(value.coreUs-value.sampleUs)<0||uint32_t(value.coreUs-value.sampleUs)>30000)return false;
     for(unsigned i=0;i<3;++i)
@@ -501,20 +532,29 @@ inline bool acceptPosGpsCoordinates(const RcProtocol::CompactTelemetryFragment& 
     b.mask|=bit;if(b.mask!=7)return true;
     PosGpsCoordinates value;memcpy(&value,b.bytes,sizeof(value));b.active=false;
     const auto& g=value.gps;
-    const uint32_t sourceAge=uint32_t(now-b.captureMs)+uint32_t(g.sourceAge8Ms)*8;
-    if(sourceAge>=1600||g.magic!=POS_FUSION_GPS_MAGIC||g.fixType>5||(g.accepted&~3U)||
+    const bool diagnosticV1=value.reserved[0]==1;
+    const uint32_t sourceAge=uint32_t(now-b.captureMs)+(diagnosticV1?
+        uint32_t(value.fcMs-g.sampleMs):uint32_t(g.sourceAge8Ms)*8);
+    if((!diagnosticV1&&sourceAge>=1600)||g.magic!=POS_FUSION_GPS_MAGIC||g.fixType>5||(g.accepted&~3U)||
        value.latE7< -900000000||value.latE7>900000000||
        value.lonE7< -1800000000||value.lonE7>1800000000||value.frameHeadingCd>=36000)return false;
-    for(auto v:value.reserved)if(v)return false;
+    if(value.reserved[0]>1)return false;
+    for(unsigned i=1;i<sizeof(value.reserved);++i)if(value.reserved[i])return false;
+    if(diagnosticV1&&r.posGpsCoordinatesValid&&
+       uint32_t(now-r.posGpsDiagnosticsLocalMs)<1600&&
+       int32_t(value.fcMs-r.posGpsCoordinates.fcMs)<=0)return true;
     const bool fresh=r.posGpsCoordinatesValid&&uint32_t(now-r.posGpsCoordinatesLocalMs)<1600;
-    if(fresh&&value.session==r.posGpsCoordinates.session&&
+    if(!diagnosticV1&&fresh&&value.session==r.posGpsCoordinates.session&&
        int32_t(g.sampleMs-r.posGpsCoordinates.gps.sampleMs)<=0)return true;
     if(fresh&&value.session!=r.posGpsCoordinates.session&&
        int32_t(value.fcMs-r.posGpsCoordinates.fcMs)<=0)return true;
     r.posGpsCoordinates=value;r.posGpsCoordinatesValid=true;
     r.posGpsCoordinatesLocalMs=now-sourceAge;
+    r.posGpsDiagnosticsLocalMs=b.captureMs;
     // Publish transformed and original coordinates together; never mixed epochs.
-    r.posFusionGps=g;r.posFusionGpsValid=true;r.posFusionGpsLocalMs=now-sourceAge;
+    if(g.sequence&&g.sampleMs){
+        r.posFusionGps=g;r.posFusionGpsValid=true;r.posFusionGpsLocalMs=now-sourceAge;
+    }
     return true;
 }
 inline bool acceptPosFusionFast(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,RadioState& r){

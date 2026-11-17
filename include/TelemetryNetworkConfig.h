@@ -16,7 +16,7 @@ namespace TelemetryNetworkConfig
     static const NetworkProfile networks[] = {
         {"Trung 2.4G", "trung1234", "192.168.1.6"},
         {"Hihi", "hien22055", "172.20.10.7"},
-        {"Dinh Hien", "dinhhien", "192.168.60.103"},
+        {"Dinh Hien", "dinhhien", "192.168.60.107"},
         {"DINH HIEN", "dinhhien", "192.168.1.3"}
     };
     constexpr uint8_t NETWORK_COUNT = sizeof(networks) / sizeof(networks[0]);

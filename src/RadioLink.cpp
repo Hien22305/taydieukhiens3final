@@ -852,7 +852,7 @@ bool RadioLink::begin(RadioState& state)
     }
 
     radio.setChannel(AppConfig::RADIO_CHANNEL);
-    radio.setDataRate(RF24_250KBPS);
+    radio.setDataRate(RF24_1MBPS);
     radio.setPALevel(RF24_PA_MIN);
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(true);
