@@ -218,12 +218,12 @@ uint32_t TelemetryUdp::connectionGeneration() { return connectionSerial; }
 // ALT11 + marked PFD2/PGR2 height-health revision 5 + atomic AFD2.
 // Fields 1..11 retain their order. Missing/stale values stay NaN.
 void TelemetryUdp::update(RadioState& r){
-    static_assert(RcProtocol::ALT_UDP_FIELD_COUNT==73,"ALT health JSON requires 73 fields");
+    static_assert(RcProtocol::ALT_UDP_FIELD_COUNT==82,"ALT JSON requires 82 fields");
     constexpr uint8_t ALT_HEALTH_REVISION=5;
     ensureWifiConnected();const uint32_t now=millis();
     if(!isConnected()||!udpStarted||!r.altTuneValid||uint32_t(now-r.altTuneLocalMs)>=500||
        uint32_t(now-lastUdpSendMs)<UDP_SEND_INTERVAL_MS)return;
-    static uint32_t lastCapture=0,lastFusionSequence=0,lastDiagCapture=0,lastHealthCapture=0;
+    static uint32_t lastCapture=0,lastFusionSequence=0,lastDiagCapture=0,lastHealthCapture=0,lastGpsCapture=0;
     static uint8_t lastAvailability=0;static bool haveSent=false;
     const auto& p=r.altTune;
     const auto& f=r.altitudeFusionDebug;
@@ -280,12 +280,15 @@ void TelemetryUdp::update(RadioState& r){
     const bool health=r.posFusionGpsValid&&g.hAccCm==RcProtocol::ALT_GPS_DIAG_MARKER&&
         g.fixType==ALT_HEALTH_REVISION&&
         uint32_t(now-r.posFusionGpsLocalMs)<600&&healthDelta>=-500&&healthDelta<=500;
-    const uint8_t availability=(diag?1:0)|(health?2:0)|(fusion?4:0);
+    RcProtocol::AltGpsVerticalSnapshot gps{};
+    const bool gpsSnapshot=r.horizontalValid&&
+        uint32_t(now-r.horizontalCaptureLocalMs)<800U&&RcProtocol::altitudeGpsVertical(r.horizontal,gps);
+    const uint8_t availability=(diag?1:0)|(health?2:0)|(fusion?4:0)|(gpsSnapshot?8:0);
     // A new diagnostic/health packet must not wait for another ALT11 anchor.
     // Emit at the existing 20 ms limit; unchanged rows remain suppressed.
     if(haveSent&&p.fcMs==lastCapture&&!newFusion&&!forceUdpSend&&
        availability==lastAvailability&&(!diag||d.fcMs==lastDiagCapture)&&
-       (!health||g.sampleMs==lastHealthCapture))return;
+       (!health||g.sampleMs==lastHealthCapture)&&(!gpsSnapshot||gps.fcMs==lastGpsCapture))return;
     if(health){
         if(g.sequence!=UINT32_MAX)values[37]=g.sequence;
         if(g.sAccCms10!=UINT16_MAX)values[38]=g.sAccCms10;
@@ -325,9 +328,34 @@ void TelemetryUdp::update(RadioState& r){
         if(f.horizontalSpeedCms!=UINT16_MAX)values[70]=f.horizontalSpeedCms*.01;
         values[71]=f.posState;values[72]=f.zSourceFlags;
     }
+    // Fields 74..76 share field 66's delayed core epoch and field 67's event.
+    // A missing/legacy extension stays NaN, never a false zero-height estimate.
+    if(fusion){
+        float z,vz;uint32_t ageMs;
+        if(RcProtocol::altitudeImuPrediction(f,z,vz,ageMs)){
+            values[73]=z*100.0;values[74]=vz*100.0;values[75]=ageMs*.001;
+        }
+    }
+    // 77..82: GPS Z cm, climb-positive Vz cm/s, FC NAV-PVT receive ms,
+    // validity flags, vAcc cm, sAcc cm/s. This is an independent GPS epoch,
+    // NOT field 65/66's delayed barometer fusion event. Never hold stale Z/Vz.
+    if(gpsSnapshot){
+        uint16_t flags=gps.flags;
+        const uint64_t sourceAge=uint64_t(uint32_t(gps.fcMs-gps.sampleMs))+
+            uint32_t(now-r.horizontalCaptureLocalMs);
+        if(sourceAge>=RcProtocol::ALT_GPS_SAMPLE_FRESH_MS)
+            flags&=uint16_t(~(RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_Z_VALID|RcProtocol::ALT_GPS_VZ_VALID));
+        if((flags&(RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_Z_VALID))==
+            (RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_Z_VALID))values[76]=gps.zM*100.0;
+        if((flags&(RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_VZ_VALID))==
+            (RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_VZ_VALID))values[77]=gps.vzMps*100.0;
+        if(flags&RcProtocol::ALT_GPS_COMPLETE)values[78]=gps.sampleMs;
+        values[79]=flags;
+        if(flags&RcProtocol::ALT_GPS_ACCURACY){values[80]=gps.vAccMm*.1;values[81]=gps.sAccMmS*.1;}
+    }
     char frame[1400];size_t used=2;frame[0]='/';frame[1]='*';
     for(uint8_t i=0;i<RcProtocol::ALT_UDP_FIELD_COUNT;++i){
-        const int digits=(i>=67&&i<=70)?2:(fusion&&(i==13||i==14))?3:(i>=56&&i<=61)?8:((i>=48&&i<=55)||(i>=62&&i<=63))?3:
+        const int digits=(i==76||i==77)?3:(i==80||i==81)?1:(i==73||i==74)?3:i==75?1:(i>=67&&i<=70)?2:(fusion&&(i==13||i==14))?3:(i>=56&&i<=61)?8:((i>=48&&i<=55)||(i>=62&&i<=63))?3:
             i==17?2:((i<18||i==39||i==40||i==46)?1:0);
         const int n=isfinite(values[i])?
             snprintf(frame+used,sizeof(frame)-used,"%s%.*f",i?",":"",digits,values[i]):
@@ -341,6 +369,6 @@ void TelemetryUdp::update(RadioState& r){
     const bool complete=udp.write(reinterpret_cast<const uint8_t*>(frame),used)==used;
     const int sent=udp.endPacket();
     if(complete&&sent==1){haveSent=true;lastCapture=p.fcMs;lastFusionSequence=fusion?f.sequence:0;
-        lastDiagCapture=diag?d.fcMs:0;lastHealthCapture=health?g.sampleMs:0;
+        lastDiagCapture=diag?d.fcMs:0;lastHealthCapture=health?g.sampleMs:0;lastGpsCapture=gpsSnapshot?gps.fcMs:0;
         lastAvailability=availability;forceUdpSend=false;lastUdpSendMs=now;}
 }
