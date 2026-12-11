@@ -8,6 +8,7 @@
 #include "AppConfig.h"
 #include "RcProtocol.h"
 #include "RadioLink.h"
+#include "PosWaitDebugTransport.h"
 
 namespace
 {
@@ -290,6 +291,8 @@ namespace
 
     void clearTelemetry(RadioState& state)
     {
+        state.posWaitDebugValid=false;state.posWaitDebugLocalMs=state.posWaitDebugIncomplete=0;
+        state.posWaitDebugPending=RadioState::CompactStage{};state.posWaitDebug={};
         state.altitudeFusionDebugValid=false;state.altitudeFusionCaptureLocalMs=0;
         state.altitudeFusionSnapshotId=0;
         state.altitudeFusionPending=RadioState::CompactStage{};
@@ -616,6 +619,10 @@ namespace
 
         uint32_t magic = 0;
         memcpy(&magic, raw, sizeof(magic));
+        if(magic==PosWaitDebug::MAGIC&&payloadSize==sizeof(PosWaitDebug::Fragment)){
+            PosWaitDebug::Fragment p{};memcpy(&p,raw,sizeof(p));
+            return PosWaitDebugTransport::accept(p,now,state);
+        }
         if(magic==RcProtocol::ALT_CONFIG_ACK_MAGIC&&payloadSize==sizeof(RcProtocol::AltitudeConfigAckPacket)){
             RcProtocol::AltitudeConfigAckPacket p{};memcpy(&p,raw,sizeof(p));
             const auto& t=altitudeTuning;

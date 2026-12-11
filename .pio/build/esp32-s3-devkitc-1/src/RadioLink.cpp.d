@@ -185,4 +185,5 @@
  .pio/libdeps/esp32-s3-devkitc-1/RF24/RF24_config.h \
  .pio/libdeps/esp32-s3-devkitc-1/RF24/nRF24L01.h include/Pins.h \
  include/AppConfig.h include/RcProtocol.h include/RadioLink.h \
- include/ControllerState.h
+ include/ControllerState.h include/PosWaitDebug.h \
+ include/PosWaitDebugTransport.h

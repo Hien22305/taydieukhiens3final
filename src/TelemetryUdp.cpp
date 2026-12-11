@@ -7,6 +7,7 @@
 #include <math.h>
 #include <Preferences.h>
 #include <string.h>
+#include <atomic>
 
 namespace
 {
@@ -15,8 +16,16 @@ namespace
     constexpr uint32_t UDP_SEND_INTERVAL_MS = 20;
     constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
     constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 5000;
+    constexpr uint32_t WIFI_DRIVER_TRANSITION_TIMEOUT_MS = 2000;
     const uint16_t localPort = TelemetryNetworkConfig::UDP_PORT;
 
+    enum class WifiPhase : uint8_t { Idle, Stopping, Starting, Connecting };
+    WifiPhase wifiPhase = WifiPhase::Idle;
+    uint32_t phaseStartedMs = 0;
+    // WiFi callbacks run on Arduino's event task. Only these flags cross tasks;
+    // the connection state machine and all driver calls stay in loop().
+    std::atomic<bool> stationStopped{true};
+    std::atomic<bool> stationStarted{false};
     int8_t selectedProfile = -1;
     WifiState connectionState = WifiState::Off;
     bool connectedBefore = false;
@@ -87,14 +96,25 @@ namespace
             static_cast<uint32_t>(WiFi.localIP()) != 0;
     }
 
+    void failWifiConnection()
+    {
+        stopUdp();
+        wifiPhase = WifiPhase::Idle;
+        connectionState = WifiState::Failed;
+        // Best-effort cancellation. The next attempt checks mode(OFF) again.
+        WiFi.mode(WIFI_OFF);
+        retryStartedMs = millis();
+    }
+
     void beginWifiConnection()
     {
         stopUdp();
-        WiFi.disconnect(false, false);
         connectionState = connectedBefore ? WifiState::Reconnecting : WifiState::Connecting;
-        attemptStartedMs = millis();
-        const auto& profile = TelemetryNetworkConfig::networks[selectedProfile];
-        WiFi.begin(profile.ssid, profile.password);
+        wifiPhase = WifiPhase::Stopping;
+        phaseStartedMs = millis();
+        // STA_STOP clears the previous attempt's asynchronous status. Do not
+        // start a new station until that event has been processed by Arduino.
+        if (!WiFi.mode(WIFI_OFF)) failWifiConnection();
     }
 
     void ensureWifiConnected()
@@ -102,8 +122,55 @@ namespace
         // No WiFi.begin(), retries, or UDP setup before a touchscreen selection.
         if (selectedProfile < 0) return;
         const uint32_t now = millis();
+        if (connectionState == WifiState::Failed)
+        {
+            if (uint32_t(now - retryStartedMs) >= WIFI_RETRY_INTERVAL_MS)
+                beginWifiConnection();
+            return;
+        }
+        if (wifiPhase == WifiPhase::Stopping)
+        {
+            if (!stationStopped.load() || WiFi.status() != WL_NO_SHIELD)
+            {
+                if (uint32_t(now - phaseStartedMs) >= WIFI_DRIVER_TRANSITION_TIMEOUT_MS)
+                    failWifiConnection();
+                return;
+            }
+            stationStopped.store(false);
+            stationStarted.store(false);
+            if (!WiFi.mode(WIFI_STA))
+            {
+                // A failed start may not generate STA_STOP at all.
+                if (WiFi.getMode() == WIFI_OFF) stationStopped.store(true);
+                failWifiConnection();
+                return;
+            }
+            WiFi.setAutoReconnect(false);
+            wifiPhase = WifiPhase::Starting;
+            phaseStartedMs = millis();
+            return;
+        }
+        if (wifiPhase == WifiPhase::Starting)
+        {
+            // STA_START sets WL_DISCONNECTED. Waiting here also prevents a
+            // late STA_STOP from overwriting the new connection's status.
+            if (!stationStarted.load() || WiFi.status() != WL_DISCONNECTED)
+            {
+                if (uint32_t(now - phaseStartedMs) >= WIFI_DRIVER_TRANSITION_TIMEOUT_MS)
+                    failWifiConnection();
+                return;
+            }
+            if (!WiFi.setSleep(false)) { failWifiConnection(); return; }
+            const auto& profile = TelemetryNetworkConfig::networks[selectedProfile];
+            attemptStartedMs = millis();
+            wifiPhase = WifiPhase::Connecting;
+            if (WiFi.begin(profile.ssid, profile.password) == WL_CONNECT_FAILED)
+                failWifiConnection();
+            return;
+        }
         if (stationConnected())
         {
+            wifiPhase = WifiPhase::Idle;
             if (connectionState != WifiState::Connected)
             {
                 connectionState = WifiState::Connected;
@@ -121,20 +188,12 @@ namespace
             beginWifiConnection();
             return;
         }
-        if (connectionState == WifiState::Failed)
-        {
-            if (uint32_t(now - retryStartedMs) >= WIFI_RETRY_INTERVAL_MS)
-                beginWifiConnection();
-            return;
-        }
-        const wl_status_t status = WiFi.status();
-        if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL ||
+        // Polling errors do not identify an attempt; Arduino can also retry
+        // its first failure internally. Give this attempt its full deadline
+        // instead of cancelling it because an earlier error is still visible.
+        if (wifiPhase == WifiPhase::Connecting &&
             uint32_t(now - attemptStartedMs) >= WIFI_CONNECT_TIMEOUT_MS)
-        {
-            connectionState = WifiState::Failed;
-            retryStartedMs = now;
-            WiFi.disconnect(false, false);
-        }
+            failWifiConnection();
     }
 }
 
@@ -143,9 +202,26 @@ void TelemetryUdp::begin()
     stopUdp();
     selectedProfile = -1;
     connectionState = WifiState::Off;
+    wifiPhase = WifiPhase::Idle;
+    phaseStartedMs = 0;
     connectedBefore = false;
     connectionSerial = 0;
     lastUdpSendMs = 0;
+    static bool eventsRegistered = false;
+    if (!eventsRegistered)
+    {
+        WiFi.onEvent([](WiFiEvent_t event)
+        {
+            if (event == ARDUINO_EVENT_WIFI_STA_START)
+                stationStarted.store(true);
+            else if (event == ARDUINO_EVENT_WIFI_STA_STOP)
+            {
+                stationStarted.store(false);
+                stationStopped.store(true);
+            }
+        });
+        eventsRegistered = true;
+    }
     WiFi.persistent(false);
     WiFi.setAutoReconnect(false);
     // Turn the radio off, including any credentials left by an older firmware.
@@ -157,14 +233,9 @@ void TelemetryUdp::begin()
 bool TelemetryUdp::connectNetwork(uint8_t index)
 {
     if (index >= networkCount()) return false;
-    if (selectedProfile == static_cast<int8_t>(index) &&
-        (isConnected() || connectionState == WifiState::Connecting ||
-         connectionState == WifiState::Reconnecting)) return true;
+    if (selectedProfile == static_cast<int8_t>(index) && isConnected()) return true;
+    if (selectedProfile != static_cast<int8_t>(index)) connectedBefore = false;
     selectedProfile = static_cast<int8_t>(index);
-    connectedBefore = false;
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(false);
-    WiFi.setSleep(false);
     beginWifiConnection();
     return true;
 }
@@ -214,161 +285,96 @@ String TelemetryUdp::localAddress()
 }
 uint32_t TelemetryUdp::connectionGeneration() { return connectionSerial; }
 
-
-// ALT11 + marked PFD2/PGR2 height-health revision 5 + atomic AFD2.
-// Fields 1..11 retain their order. Missing/stale values stay NaN.
 void TelemetryUdp::update(RadioState& r){
-    static_assert(RcProtocol::ALT_UDP_FIELD_COUNT==82,"ALT JSON requires 82 fields");
-    constexpr uint8_t ALT_HEALTH_REVISION=5;
     ensureWifiConnected();const uint32_t now=millis();
-    if(!isConnected()||!udpStarted||!r.altTuneValid||uint32_t(now-r.altTuneLocalMs)>=500||
-       uint32_t(now-lastUdpSendMs)<UDP_SEND_INTERVAL_MS)return;
-    static uint32_t lastCapture=0,lastFusionSequence=0,lastDiagCapture=0,lastHealthCapture=0,lastGpsCapture=0;
-    static uint8_t lastAvailability=0;static bool haveSent=false;
-    const auto& p=r.altTune;
-    const auto& f=r.altitudeFusionDebug;
-    const int32_t fusionDelta=int32_t(p.fcMs-f.captureMs);
-    const bool fusion=r.altitudeFusionDebugValid&&
-        uint32_t(now-r.altitudeFusionCaptureLocalMs)<RcProtocol::ALT_FUSION_DEBUG_FRESH_MS&&
-        fusionDelta>=-500&&fusionDelta<=500;
-    // Do not lose a completed fusion just because ALT11 has not changed yet.
-    const bool newFusion=fusion&&f.sequence!=lastFusionSequence;
-    const auto& d=r.posFusionDiag;
-    const int32_t captureDelta=int32_t(p.fcMs-d.fcMs);
-    const bool diag=r.posFusionDiagValid&&d.flowBlendPercent==0xA8&&
-        uint32_t(now-r.posFusionDiagLocalMs)<350&&captureDelta>=-500&&captureDelta<=500;
-    double values[RcProtocol::ALT_UDP_FIELD_COUNT];for(double& v:values)v=NAN;
-    const double scales[11]={.1,.1,.1,.1,.1,1,1,1,.1,.1,.1};
-    for(uint8_t i=0;i<11;++i)
-        if(p.values[i]!=INT16_MIN)values[i]=p.values[i]*scales[i];
-    if(diag){
-        if(d.accelBiasCms2[0]!=INT16_MIN)values[11]=d.accelBiasCms2[0]*.1;
-        if(d.accelBiasCms2[1]!=INT16_MIN)values[12]=d.accelBiasCms2[1]*.1;
-        if(d.imuAccelCms2[0]!=INT16_MIN)values[13]=d.imuAccelCms2[0]*.1;
-        if(d.imuAccelCms2[1]!=INT16_MIN)values[14]=d.imuAccelCms2[1]*.1;
-        // Explicit signed decoding of the legacy uint16 slots (0x8000 = missing).
-        if(d.trackingPositionCm!=0x8000)values[15]=
-            (d.trackingPositionCm<0x8000?int32_t(d.trackingPositionCm):int32_t(d.trackingPositionCm)-65536)*.1;
-        if(d.trackingVelocityCms!=0x8000)values[16]=
-            (d.trackingVelocityCms<0x8000?int32_t(d.trackingVelocityCms):int32_t(d.trackingVelocityCms)-65536)*.1;
-        if(d.gpsPosRatio100!=255)values[17]=d.gpsPosRatio100*.01;
-        if(d.gpsVelRatio100!=255)values[18]=d.gpsVelRatio100;
-        values[19]=d.flowAcquireCount;
-        if(d.headingAgeMs!=UINT16_MAX)values[20]=d.headingAgeMs;
-        if(d.dropped!=UINT16_MAX)values[21]=d.dropped;
-        values[22]=(d.flowRatio100&1)?1:0;
-        values[23]=(d.flowRatio100&2)?1:0;
-        values[24]=(d.flowRatio100&4)?1:0;
-        values[25]=(d.flowRatio100&8)?1:0;
-        values[26]=(d.flowRatio100&16)?1:0;
-        values[27]=d.positionSigmaDm;values[28]=d.maxUpdateUs;
-        values[34]=d.fcMs;values[35]=uint32_t(now-r.posFusionDiagLocalMs);
+    static uint32_t rateMs=0,rateCount=0;
+    static float exchangeHz=0;static bool rateValid=false;
+    const uint32_t exchanges=r.txOkCount+r.txFailCount;
+    if(!rateMs){rateMs=now;rateCount=exchanges;}
+    if(uint32_t(now-rateMs)>=1000U){
+        exchangeHz=float(uint32_t(exchanges-rateCount))*1000.0f/uint32_t(now-rateMs);
+        rateCount=exchanges;rateMs=now;rateValid=true;
     }
-    values[29]=(p.flags&1)?1:0;values[30]=(p.flags&2)?1:0;
-    values[31]=(p.flags&4)?1:0;values[32]=(p.flags&8)?1:0;
-    values[33]=p.fcMs;values[36]=diag?1:0;
-    // Reuse the existing PGR2 packet, not additional ACKs or protocol headers.
-    // 38 last accepted BARO HEIGHT age (bias-only does not refresh),
-    // 39 accepted range age, 40 sigma Z cm, 41 sigma Vz cm/s,
-    // 42 height-invalid mask, 43 accepted ANY height age,
-    // 44 original RC vertical command %, 45 health FC capture ms,
-    // 46 health receive age ms, 47 existing world AccZ before LPF,
-    // 48 height diagnostic available. All source ages are AT field 45 capture.
-    // Revision check prevents old GPS ALT payloads being decoded as health.
-    const auto& g=r.posFusionGps;
-    const int32_t healthDelta=int32_t(p.fcMs-g.sampleMs);
-    const bool health=r.posFusionGpsValid&&g.hAccCm==RcProtocol::ALT_GPS_DIAG_MARKER&&
-        g.fixType==ALT_HEALTH_REVISION&&
-        uint32_t(now-r.posFusionGpsLocalMs)<600&&healthDelta>=-500&&healthDelta<=500;
-    RcProtocol::AltGpsVerticalSnapshot gps{};
-    const bool gpsSnapshot=r.horizontalValid&&
-        uint32_t(now-r.horizontalCaptureLocalMs)<800U&&RcProtocol::altitudeGpsVertical(r.horizontal,gps);
-    const uint8_t availability=(diag?1:0)|(health?2:0)|(fusion?4:0)|(gpsSnapshot?8:0);
-    // A new diagnostic/health packet must not wait for another ALT11 anchor.
-    // Emit at the existing 20 ms limit; unchanged rows remain suppressed.
-    if(haveSent&&p.fcMs==lastCapture&&!newFusion&&!forceUdpSend&&
-       availability==lastAvailability&&(!diag||d.fcMs==lastDiagCapture)&&
-       (!health||g.sampleMs==lastHealthCapture)&&(!gpsSnapshot||gps.fcMs==lastGpsCapture))return;
-    if(health){
-        if(g.sequence!=UINT32_MAX)values[37]=g.sequence;
-        if(g.sAccCms10!=UINT16_MAX)values[38]=g.sAccCms10;
-        const uint32_t packedSigma=uint32_t(g.positionCm[0]);
-        const uint16_t sigmaZ=uint16_t(packedSigma),sigmaVz=uint16_t(packedSigma>>16);
-        if(sigmaZ!=UINT16_MAX)values[39]=sigmaZ*.1;
-        if(sigmaVz!=UINT16_MAX)values[40]=sigmaVz*.1;
-        values[41]=g.satellites;
-        if(g.positionCm[1]!=INT32_MIN)values[42]=g.positionCm[1];
-        if(g.velocityCms10[0]!=INT16_MIN)values[43]=g.velocityCms10[0];
-        values[44]=g.sampleMs;values[45]=uint32_t(now-r.posFusionGpsLocalMs);
-        if(g.velocityCms10[1]!=INT16_MIN)values[46]=g.velocityCms10[1]*.1;
-    }
-    values[47]=health?1:0;
-    // Fields 49..67 are ONE fusion event, not current-time controller states.
-    if(fusion){
-        for(unsigned i=0;i<3;++i){values[48+i]=f.before[i]*100.0;values[51+i]=f.after[i]*100.0;}
-        for(unsigned i=0;i<2;++i)values[54+i]=f.delayedOutput[i]*100.0;
-        for(unsigned i=0;i<3;++i){values[56+i]=f.gain[i];values[59+i]=f.variance[i];}
-        if(f.predictionValid){values[62]=f.accelerationZ*100.0;values[63]=f.accelBiasZ*100.0;}
-        values[64]=f.sampleUs;values[65]=f.coreUs;values[66]=f.sequence;
-        // These existing event-specific fields must agree with the core/gains.
-        // Their timestamp is now field 65, not the live PFD2 capture in field 35.
-        values[13]=f.measurementM*100.0;values[14]=f.innovationM*100.0;
-        values[17]=fmin(2.54,double(f.testRatio));values[18]=f.status;
-        // Field 21 is the last PROCESSED baro age, including rejections.
-        // Field 38 is the last ACCEPTED baro height age. Exact AFD2 event
-        // alignment uses the new sample/core timestamps and sequence instead.
-        values[28]=f.intervalMs;
-    }
-    // Fields 68..73 are the frozen motion/source snapshot assembled within
-    // 60 ms after this fusion event capture, not the delayed core epoch.
-    if(fusion){
-        if(f.rollCd!=INT16_MIN)values[67]=f.rollCd*.01;
-        if(f.pitchCd!=INT16_MIN)values[68]=f.pitchCd*.01;
-        if(f.yawRateDps10!=INT16_MIN)values[69]=f.yawRateDps10*.1;
-        if(f.horizontalSpeedCms!=UINT16_MAX)values[70]=f.horizontalSpeedCms*.01;
-        values[71]=f.posState;values[72]=f.zSourceFlags;
-    }
-    // Fields 74..76 share field 66's delayed core epoch and field 67's event.
-    // A missing/legacy extension stays NaN, never a false zero-height estimate.
-    if(fusion){
-        float z,vz;uint32_t ageMs;
-        if(RcProtocol::altitudeImuPrediction(f,z,vz,ageMs)){
-            values[73]=z*100.0;values[74]=vz*100.0;values[75]=ageMs*.001;
-        }
-    }
-    // 77..82: GPS Z cm, climb-positive Vz cm/s, FC NAV-PVT receive ms,
-    // validity flags, vAcc cm, sAcc cm/s. This is an independent GPS epoch,
-    // NOT field 65/66's delayed barometer fusion event. Never hold stale Z/Vz.
-    if(gpsSnapshot){
-        uint16_t flags=gps.flags;
-        const uint64_t sourceAge=uint64_t(uint32_t(gps.fcMs-gps.sampleMs))+
-            uint32_t(now-r.horizontalCaptureLocalMs);
-        if(sourceAge>=RcProtocol::ALT_GPS_SAMPLE_FRESH_MS)
-            flags&=uint16_t(~(RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_Z_VALID|RcProtocol::ALT_GPS_VZ_VALID));
-        if((flags&(RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_Z_VALID))==
-            (RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_Z_VALID))values[76]=gps.zM*100.0;
-        if((flags&(RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_VZ_VALID))==
-            (RcProtocol::ALT_GPS_FRESH|RcProtocol::ALT_GPS_VZ_VALID))values[77]=gps.vzMps*100.0;
-        if(flags&RcProtocol::ALT_GPS_COMPLETE)values[78]=gps.sampleMs;
-        values[79]=flags;
-        if(flags&RcProtocol::ALT_GPS_ACCURACY){values[80]=gps.vAccMm*.1;values[81]=gps.sAccMmS*.1;}
-    }
-    char frame[1400];size_t used=2;frame[0]='/';frame[1]='*';
-    for(uint8_t i=0;i<RcProtocol::ALT_UDP_FIELD_COUNT;++i){
-        const int digits=(i==76||i==77)?3:(i==80||i==81)?1:(i==73||i==74)?3:i==75?1:(i>=67&&i<=70)?2:(fusion&&(i==13||i==14))?3:(i>=56&&i<=61)?8:((i>=48&&i<=55)||(i>=62&&i<=63))?3:
-            i==17?2:((i<18||i==39||i==40||i==46)?1:0);
-        const int n=isfinite(values[i])?
-            snprintf(frame+used,sizeof(frame)-used,"%s%.*f",i?",":"",digits,values[i]):
-            snprintf(frame+used,sizeof(frame)-used,"%snan",i?",":"");
-        if(n<0||size_t(n)>=sizeof(frame)-used)return;
-        used+=size_t(n);
-    }
-    if(used+4>sizeof(frame))return;
+    if(!isConnected()||!udpStarted||uint32_t(now-lastUdpSendMs)<UDP_SEND_INTERVAL_MS)return;
+    using namespace RcProtocol;
+    const bool fast=r.posFusionFastValid&&uint32_t(now-r.posFusionFastLocalMs)<400;
+    const bool gps=r.posFusionGpsValid&&uint32_t(now-r.posFusionGpsLocalMs)<1600;
+    const bool diag=r.posFusionDiagValid&&uint32_t(now-r.posFusionDiagLocalMs)<1200;
+    const bool applied=r.posFusionAppliedValid&&uint32_t(now-r.posFusionAppliedLocalMs)<5000;
+    const auto& f=r.posFusionFast;const auto& g=r.posFusionGps;const auto& d=r.posFusionDiag;const auto& t=r.posFusionApplied;
+    const auto& c=r.posGpsCoordinates;
+    const auto& w=r.posWaitDebug;
+    const bool dbg=r.posWaitDebugValid&&uint32_t(now-r.posWaitDebugLocalMs)<PosWaitDebug::FRESH_MS&&
+        (!fast||w.session==f.session);
+    const bool event=dbg&&w.eventSequence;
+    const bool gpsDiagnostics=r.posGpsCoordinatesValid&&c.reserved[0]==1&&
+        uint32_t(now-r.posGpsDiagnosticsLocalMs)<1600;
+    const bool coordinates=gps&&r.posGpsCoordinatesValid&&uint32_t(now-r.posGpsCoordinatesLocalMs)<1600&&
+        c.gps.sequence==g.sequence&&c.gps.sampleMs==g.sampleMs&&(!fast||c.session==f.session);
+    static bool sent=false;static uint32_t lastFast=0,lastGps=0,lastDiag=0,lastRevision=0,lastHeartbeat=0;
+    static uint32_t lastGpsDiagnostic=0;
+    static uint32_t lastDebugSequence=0;
+    static uint8_t lastValid=0;
+    const uint8_t valid=(fast?1:0)|(gps?2:0)|(diag?4:0)|(applied?8:0)|(dbg?16:0);
+    if(!forceUdpSend&&sent&&valid==lastValid&&(!gpsDiagnostics||c.fcMs==lastGpsDiagnostic)&&(!fast||f.fcMs==lastFast)&&(!gps||g.sequence==lastGps)&&
+       (!diag||d.fcMs==lastDiag)&&(!dbg||w.sequence==lastDebugSequence)&&(!applied||t.revision==lastRevision)&&uint32_t(now-lastHeartbeat)<1000)return;
+    char frame[1400];size_t used=2;frame[0]='/';frame[1]='*';bool overflow=false;
+    bool first=true;
+    const auto out=[&](double v,uint8_t precision=3){
+        if(overflow)return;
+        const int n=isfinite(v)?snprintf(frame+used,sizeof(frame)-used,"%s%.*f",first?"":",",precision,v):
+            snprintf(frame+used,sizeof(frame)-used,"%snan",first?"":",");
+        if(n<0||size_t(n)>=sizeof(frame)-used){overflow=true;return;}
+        used+=size_t(n);first=false;
+    };
+    const auto i16=[](int16_t x,double scale)->double{return x==INT16_MIN?NAN:x*scale;};
+    const auto i8=[](int8_t x,double scale)->double{return x==INT8_MIN?NAN:x*scale;};
+    const auto u8=[](uint8_t x,double scale)->double{return x==255?NAN:x*scale;};
+    const auto u16=[](uint16_t x,double scale)->double{return x==UINT16_MAX?NAN:x*scale;};
+    const auto i32=[](int32_t x,double scale)->double{return x==INT32_MIN?NAN:x*scale;};
+    out(fast?double(f.fcMs):NAN,0);out(gps?double(g.sampleMs):NAN,0);out(gps?double(g.sequence):NAN,0);
+    out(fast?double(f.flags):NAN,0);out(fast?double(f.phaseReasons&4095U):NAN,0);
+    out(fast?double(f.phaseReasons>>13):NAN,0);out(fast?double((f.phaseReasons>>12)&1):NAN,0);
+    out(fast?double((f.flags&2048U)!=0):NAN,0); // 1..8 clocks, flags, phase, requested/active
+    out(fast?i16(f.altitudeCm,.01):NAN);out(fast?i16(f.verticalVelocityCms10,.001):NAN);
+    for(auto v:f.positionCm)out(fast?i16(v,.01):NAN);
+    for(auto v:f.velocityCms10)out(fast?i16(v,.001):NAN);
+    for(auto v:f.targetPositionCm)out(fast?i16(v,.01):NAN);
+    for(auto v:f.targetVelocityCms10)out(fast?i16(v,.001):NAN); // 9..18 SI, actual PID speed setpoint
+    for(auto v:f.commandedHalfDeg)out(fast?i8(v,.5):NAN,2);
+    for(auto v:f.actualHalfDeg)out(fast?i8(v,.5):NAN,2);
+    out(fast?i16(f.yawRateDps10,.1):NAN,2);out(fast?u16(f.headingCd,.01):NAN,2); // 19..24
+    for(auto v:f.mtfVelocityCms)out(fast?i16(v,.01):NAN);
+    for(auto v:g.positionCm)out(gps?i32(v,.01):NAN);
+    for(auto v:g.velocityCms10)out(gps?i16(v,.001):NAN);
+    out(gps?u16(g.hAccCm,.01):NAN);out(gps?u16(g.sAccCms10,.001):NAN);
+    out(gps?double(g.fixType):NAN,0);out(gps?double(g.satellites):NAN,0); // 25..34 raw observations in same XY frame
+    out(fast?double(f.flowQuality):NAN,0);out(fast?u8(f.flowAge10Ms,10):NAN,0);
+    out(fast?u8(f.gpsAge10Ms,10):NAN,0);out(diag?u8(d.positionSigmaDm,.1):NAN);
+    out(fast?u8(f.velocitySigmaCms,.01):NAN);
+    out(diag?u8(d.gpsPosRatio100,.01):NAN);out(diag?u8(d.gpsVelRatio100,.01):NAN);out(diag?u8(d.flowRatio100,.01):NAN);
+    for(auto v:d.accelBiasCms2)out(diag?i16(v,.01):NAN);
+    for(auto v:d.imuAccelCms2)out(diag?i16(v,.01):NAN);
+    out(diag?u16(d.trackingVelocityCms,.01):NAN);out(diag?u16(d.trackingPositionCm,.01):NAN);
+    out(diag?u16(d.headingAgeMs,1):NAN,0);out(diag?u8(d.gpsPositionAge10Ms,10):NAN,0); // 35..50
+    out(fast?double(f.session):NAN,0);out(fast?double(uint32_t(now-r.posFusionFastLocalMs)):NAN,0);
+    out(gps?double(uint32_t(now-r.posFusionGpsLocalMs)):NAN,0);
+    out(diag?double(uint32_t(now-r.posFusionDiagLocalMs)):NAN,0);
+    out(diag?double(d.maxUpdateUs):NAN,0);out(diag?double(d.dropped):NAN,0);
+    out(coordinates?double(c.latE7)*1e-7:NAN,7);out(coordinates?double(c.lonE7)*1e-7:NAN,7);
+    out(coordinates?i32(c.northCm,.01):NAN);out(coordinates?i32(c.eastCm,.01):NAN);
+    out(gpsDiagnostics?double(c.gpsEpochIntervalMs):NAN,0);out(gpsDiagnostics?double(c.waitEventWord):NAN,0);
+    out(applied?double(t.revision):NAN,0);out(applied?double(uint32_t(now-r.posFusionAppliedLocalMs)):NAN,0);
+    for(auto v:f.pilotVelocityCms)out(fast?i8(v,.01):NAN);
+    out(gps?double(g.accepted):NAN,0);out(diag?double(d.flowAcquireCount):NAN,0); // 51..68
+#define POS_WAIT_FIELD(name,units,value,precision) out(value,precision);
+#include "PosWaitUdpFields.inc"
+#undef POS_WAIT_FIELD
+    if(overflow||used+3>sizeof(frame))return;
     frame[used++]='*';frame[used++]='/';frame[used++]='\n';
-    if(!udp.beginPacket(computerAddress(uint8_t(selectedProfile)),localPort))return;
+    if(!udp.beginPacket(computerAddress(static_cast<uint8_t>(selectedProfile)),localPort))return;
     const bool complete=udp.write(reinterpret_cast<const uint8_t*>(frame),used)==used;
-    const int sent=udp.endPacket();
-    if(complete&&sent==1){haveSent=true;lastCapture=p.fcMs;lastFusionSequence=fusion?f.sequence:0;
-        lastDiagCapture=diag?d.fcMs:0;lastHealthCapture=health?g.sampleMs:0;lastGpsCapture=gpsSnapshot?gps.fcMs:0;
-        lastAvailability=availability;forceUdpSend=false;lastUdpSendMs=now;}
+    if(udp.endPacket()==1&&complete){forceUdpSend=false;lastUdpSendMs=lastHeartbeat=now;sent=true;lastValid=valid;
+        lastDebugSequence=dbg?w.sequence:0;
+        lastGpsDiagnostic=gpsDiagnostics?c.fcMs:0;lastFast=fast?f.fcMs:0;lastGps=gps?g.sequence:0;lastDiag=diag?d.fcMs:0;lastRevision=applied?t.revision:0;}
 }

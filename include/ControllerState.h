@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include "RcProtocol.h"
+#include "PosWaitDebug.h"
 #include <math.h>
 #include <string.h>
 
@@ -83,6 +84,10 @@ struct RadioState
     RcProtocol::GpsEpochTelemetry gpsEpoch{};
     bool gpsEpochValid=false;uint32_t gpsEpochSampleLocalMs=0;
     CompactStage epochPending,horizontalPending;
+    CompactStage posWaitDebugPending;
+    PosWaitDebug::Snapshot posWaitDebug{};
+    bool posWaitDebugValid=false;
+    uint32_t posWaitDebugLocalMs=0,posWaitDebugIncomplete=0;
     RcProtocol::HorizontalTuneTelemetry horizontal{};
     bool horizontalValid=false;uint32_t horizontalCaptureLocalMs=0;
     uint16_t horizontalSnapshotId=0;

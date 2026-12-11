@@ -202,5 +202,6 @@
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/cores/esp32/cbuf.h \
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/libraries/WiFi/src/WiFiUdp.h \
  include/TelemetryUdp.h include/ControllerState.h include/RcProtocol.h \
- include/TelemetryNetworkConfig.h \
- C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/libraries/Preferences/src/Preferences.h
+ include/PosWaitDebug.h include/TelemetryNetworkConfig.h \
+ C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/libraries/Preferences/src/Preferences.h \
+ include/PosWaitUdpFields.inc

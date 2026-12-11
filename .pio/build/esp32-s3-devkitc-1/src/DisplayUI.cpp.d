@@ -195,4 +195,5 @@
  .pio/libdeps/esp32-s3-devkitc-1/Adafruit\ GFX\ Library/Adafruit_SPITFT_Macros.h \
  .pio/libdeps/esp32-s3-devkitc-1/XPT2046_Touchscreen/XPT2046_Touchscreen.h \
  include/Pins.h include/DisplayUI.h include/ControllerState.h \
- include/RcProtocol.h include/TelemetryUdp.h include/WebTuning.h
+ include/RcProtocol.h include/PosWaitDebug.h include/TelemetryUdp.h \
+ include/WebTuning.h

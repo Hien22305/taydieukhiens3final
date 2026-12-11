@@ -179,7 +179,7 @@
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32s3/include/esp_hw_support/include/soc/esp32/spiram.h \
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/cores/esp32/io_pin_remap.h \
  C:/Users/Admin/.platformio/packages/framework-arduinoespressif32/cores/esp32/Arduino.h \
- include/ControllerState.h include/RcProtocol.h \
+ include/ControllerState.h include/RcProtocol.h include/PosWaitDebug.h \
  include/ControllerInputs.h include/Gimbal.h include/ControlMapper.h \
  include/RadioLink.h include/DisplayUI.h include/TelemetryUdp.h \
  include/WebTuning.h
