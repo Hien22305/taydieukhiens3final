@@ -291,6 +291,9 @@ namespace
 
     void clearTelemetry(RadioState& state)
     {
+        state.windFastValid=state.windDiagValid=false;
+        state.windPending=RadioState::CompactStage{};
+        state.windFastLocalMs=state.windDiagLocalMs=0;state.windFastId=0;
         state.posWaitDebugValid=false;state.posWaitDebugLocalMs=state.posWaitDebugIncomplete=0;
         state.posWaitDebugPending=RadioState::CompactStage{};state.posWaitDebug={};
         state.altitudeFusionDebugValid=false;state.altitudeFusionCaptureLocalMs=0;
@@ -672,6 +675,14 @@ namespace
         if(magic==RcProtocol::MOTION_TELEMETRY_MAGIC&&payloadSize==sizeof(RcProtocol::MotionTelemetryPacket)) {
             RcProtocol::MotionTelemetryPacket p{};memcpy(&p,raw,sizeof(p));
             return MotionTransport::acceptMotion(p,now,state);
+        }
+        if(magic==WindTune::FAST_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)){
+            RcProtocol::CompactTelemetryFragment p{};memcpy(&p,raw,sizeof(p));
+            return MotionTransport::acceptWindFast(p,now,state);
+        }
+        if(magic==WindTune::DIAG_MAGIC&&payloadSize==sizeof(WindTune::Diag)){
+            WindTune::Diag p{};memcpy(&p,raw,sizeof(p));
+            return MotionTransport::acceptWindDiag(p,now,state);
         }
         if(magic==RcProtocol::POS_FUSION_FAST_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)){
             RcProtocol::CompactTelemetryFragment p{};memcpy(&p,raw,sizeof(p));

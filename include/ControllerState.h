@@ -96,6 +96,12 @@ struct RadioState
     struct QualityRecord {uint32_t sequence=0,receivedMs=0;uint32_t hAcc=0,vAcc=0,sAcc=0;bool valid=false;};
     QualityRecord qualityCache[16]{};uint8_t qualityHead=0;
     RcProtocol::PosFusionFast posFusionFast{};
+    WindTune::Fast windFast{};
+    WindTune::Diag windDiag{};
+    CompactStage windPending;
+    bool windFastValid=false,windDiagValid=false;
+    uint16_t windFastId=0;
+    uint32_t windFastLocalMs=0,windDiagLocalMs=0;
     RcProtocol::PosFusionGps posFusionGps{};
     RcProtocol::PosFusionDiag posFusionDiag{};
     RcProtocol::BaroSurveySnapshot baroSurvey{};
@@ -506,6 +512,47 @@ inline bool accept(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,Ra
 
 // Common decoders are shared byte-for-byte by GPS and MTF profiles.
 namespace MotionTransport {
+inline bool acceptWindFast(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,RadioState& r){
+    using namespace WindTune;
+    if(p.magic!=FAST_MAGIC||p.part>=PARTS||uint32_t(p.age8Ms)*8>=FRESH_MS)return false;
+    const bool recent=r.windFastValid&&uint32_t(now-r.windFastLocalMs)<FRESH_MS;
+    if(recent&&int16_t(p.snapshotId-r.windFastId)<=0)return true;
+    auto& b=r.windPending;
+    const bool expired=!b.active||uint32_t(now-b.startMs)>=TRANSFER_MS;
+    if(expired||p.snapshotId!=b.id){
+        if(!expired&&int16_t(p.snapshotId-b.id)<0)return true;
+        b=RadioState::CompactStage{};b.active=true;b.id=p.snapshotId;b.startMs=now;
+        b.captureMs=now-uint32_t(p.age8Ms)*8;
+    }
+    const uint32_t capture=now-uint32_t(p.age8Ms)*8;
+    if(int32_t(capture-b.captureMs)<0)b.captureMs=capture;
+    if(uint32_t(now-b.captureMs)>=FRESH_MS){b.active=false;return false;}
+    if(b.mask&0x80U)return false; // conflicting duplicate poisons this ID until timeout/new ID
+    const uint8_t bit=uint8_t(1U<<p.part);
+    if(b.mask&bit){
+        const bool same=memcmp(b.bytes+p.part*PART_BYTES,p.payload,PART_BYTES)==0;
+        if(!same)b.mask=0x80U;
+        return same;
+    }
+    memcpy(b.bytes+p.part*PART_BYTES,p.payload,PART_BYTES);b.mask|=bit;
+    if(b.mask!=3)return true;
+    Fast value{};memcpy(&value,b.bytes,sizeof(value));b.active=false;
+    if(recent&&int32_t(value.sampleUs-r.windFast.sampleUs)<=0)return true;
+    if(((value.flags&BARO_OK)&&!isfinite(value.baroHeightM))||
+       ((value.flags&ATTITUDE_OK)&&(value.eulerCd[0]==INT16_MIN||value.eulerCd[1]==INT16_MIN||
+         value.eulerCd[2]==INT16_MIN)))return false;
+    if(r.windFastValid&&!recent&&int32_t(value.sampleUs-r.windFast.sampleUs)<0)r.windDiagValid=false;
+    r.windFast=value;r.windFastValid=true;r.windFastLocalMs=b.captureMs;r.windFastId=p.snapshotId;
+    return true;
+}
+inline bool acceptWindDiag(const WindTune::Diag& p,uint32_t now,RadioState& r){
+    if(p.magic!=WindTune::DIAG_MAGIC)return false;
+    if(!isfinite(p.windVariance[0])||!isfinite(p.windVariance[1])||
+       p.windVariance[0]<0||p.windVariance[1]<0)return false;
+    if(r.windDiagValid&&uint32_t(now-r.windDiagLocalMs)<WindTune::DIAG_FRESH_MS&&
+       p.session==r.windDiag.session&&int32_t(p.sampleUs-r.windDiag.sampleUs)<=0)return true;
+    r.windDiag=p;r.windDiagValid=true;r.windDiagLocalMs=now;return true;
+}
 inline bool acceptMotion(const RcProtocol::MotionTelemetryPacket& p,uint32_t now,RadioState& r) {
     using namespace RcProtocol;
     if(p.magic!=MOTION_TELEMETRY_MAGIC||(p.flags&0xE000U)||

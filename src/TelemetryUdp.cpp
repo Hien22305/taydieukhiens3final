@@ -14,6 +14,9 @@ namespace
     using TelemetryUdp::WifiState;
     WiFiUDP udp;
     constexpr uint32_t UDP_SEND_INTERVAL_MS = 20;
+    // This file is the controller-side tune profile selector. Set false for
+    // the existing POS 120-field output, paired with the FC RadioLink profile.
+    constexpr bool WIND_TUNE_OUTPUT = true;
     constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
     constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 5000;
     constexpr uint32_t WIFI_DRIVER_TRANSITION_TIMEOUT_MS = 2000;
@@ -297,6 +300,52 @@ void TelemetryUdp::update(RadioState& r){
     }
     if(!isConnected()||!udpStarted||uint32_t(now-lastUdpSendMs)<UDP_SEND_INTERVAL_MS)return;
     using namespace RcProtocol;
+    if(WIND_TUNE_OUTPUT){
+        const auto& f=r.windFast;const auto& d=r.windDiag;
+        const bool fast=r.windFastValid&&uint32_t(now-r.windFastLocalMs)<WindTune::FRESH_MS;
+        const bool diag=r.windDiagValid&&uint32_t(now-r.windDiagLocalMs)<WindTune::DIAG_FRESH_MS;
+        static bool sentWind=false,lastWindValid=false;
+        static uint32_t lastWindSample=0,lastWindHeartbeat=0;
+        // Emit at each new complete fast frame; slow diagnostics piggyback.
+        // No rows are manufactured merely because a sensor age increased.
+        if(!forceUdpSend&&sentWind&&fast==lastWindValid&&(!fast||f.sampleUs==lastWindSample)&&
+           uint32_t(now-lastWindHeartbeat)<1000U)return;
+        char frame[768];size_t used=2;frame[0]='/';frame[1]='*';bool overflow=false,first=true;
+        unsigned fields=0;
+        const auto out=[&](double v,uint8_t precision=3){
+            ++fields;if(overflow)return;
+            const int n=isfinite(v)?snprintf(frame+used,sizeof(frame)-used,"%s%.*f",first?"":",",precision,v):
+                snprintf(frame+used,sizeof(frame)-used,"%snan",first?"":",");
+            if(n<0||size_t(n)>=sizeof(frame)-used){overflow=true;return;}
+            used+=size_t(n);first=false;
+        };
+        const auto si=[](int16_t x,double scale)->double{return x==INT16_MIN?NAN:x*scale;};
+        const auto ui=[](uint16_t x,double scale)->double{return x==UINT16_MAX?NAN:x*scale;};
+        out(fast?double(f.sampleUs):NAN,0);out(fast?f.baroHeightM:NAN,4);
+        out(fast?double(f.sequence):NAN,0);out(fast?double(f.flags):NAN,0);
+        for(auto v:f.groundVelocityBodyMmS)out(fast?si(v,.001):NAN);
+        for(auto v:f.specificForceMmSS)out(fast?si(v,.001):NAN);
+        out(fast?ui(f.rangeVerticalMm,.001):NAN);
+        out(fast?ui(f.baroAge100Us,.1):NAN,1);out(fast?ui(f.rangeAge100Us,.1):NAN,1);
+        out(fast?ui(f.velocityAge100Us,.1):NAN,1);
+        for(auto v:f.accelBiasMmSS)out(fast?si(v,.001):NAN);
+        for(auto v:f.windWorldMmS)out(fast?si(v,.001):NAN);
+        for(auto v:f.eulerCd)out(fast?si(v,.01):NAN,2);
+        out(fast?ui(f.gyroNormMilliRadS,.001):NAN);out(fast?ui(f.airDensityMilliKgM3,.001):NAN);
+        out(diag?double(d.sampleUs):NAN,0);
+        for(float v:d.windVariance)out(diag?v:NAN,6);
+        for(auto v:d.innovationMmSS)out(diag?si(v,.001):NAN);
+        for(auto v:d.testRatioMilli)out(diag?ui(v,.001):NAN);
+        out(diag?ui(d.sAccMmS,.001):NAN);out(diag?ui(d.maxUpdateUs,1):NAN,0);
+        out(diag?ui(d.imuWindowUs,1):NAN,0);out(diag?double(d.session):NAN,0);
+        if(overflow||fields!=WindTune::FIELD_COUNT||used+3>sizeof(frame))return;
+        frame[used++]='*';frame[used++]='/';frame[used++]='\n';
+        if(!udp.beginPacket(computerAddress(static_cast<uint8_t>(selectedProfile)),localPort))return;
+        const bool complete=udp.write(reinterpret_cast<const uint8_t*>(frame),used)==used;
+        if(udp.endPacket()==1&&complete){forceUdpSend=false;lastUdpSendMs=now;
+            sentWind=true;lastWindValid=fast;lastWindSample=f.sampleUs;lastWindHeartbeat=now;}
+        return;
+    }
     const bool fast=r.posFusionFastValid&&uint32_t(now-r.posFusionFastLocalMs)<400;
     const bool gps=r.posFusionGpsValid&&uint32_t(now-r.posFusionGpsLocalMs)<1600;
     const bool diag=r.posFusionDiagValid&&uint32_t(now-r.posFusionDiagLocalMs)<1200;
