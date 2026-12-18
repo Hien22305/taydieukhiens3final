@@ -81,6 +81,7 @@ namespace
     ButtonRect btnTrimMain = {266, 2, 50, 30}; 
     ButtonRect btnWifiMain = {212, 2, 50, 30};
     ButtonRect btnBackWifi  = {260, 2, 55, 30};
+    ButtonRect btnTune = {5, 2, 103, 30};
 
     // Các nút trên màn hình TRIM
     ButtonRect btnRollMinus  = {20,  60, 60, 40};
@@ -255,32 +256,20 @@ namespace
     // ========================================================
     // CÁC HÀM VẼ GIAO DIỆN CHÍNH CŨ GIỮ NGUYÊN
     // ========================================================
-    void drawLinkIndicator(const RadioState& radio, bool paused)
+    void drawLinkIndicator(const RadioState& radio, bool paused, uint32_t now)
     {
-        const bool linkActive=radio.linkActive, warning=radio.ackWarning;
-        const bool statsValid=radio.linkStatsValid;
-        const uint8_t ackPercent=radio.ackSuccessPercent, powerLevel=radio.radioPowerLevel;
-        const uint32_t retriesLastSecond=radio.retriesLastSecond;
-        tft.fillRect(88, 1, 120, 10, ST77XX_BLACK); // Header rows: LINK, SAT, HOME.
-        tft.setTextColor(!linkActive || paused || radio.driverFault ? ST77XX_RED :
-                         warning ? ST77XX_YELLOW : ST77XX_GREEN, ST77XX_BLACK);
-        static const char* const powerNames[] = {"MI", "LO", "HI", "MA"};
-        const char* powerName = powerLevel < 4 ? powerNames[powerLevel] : "--";
-        char text[32];
-        if (radio.driverFault)
-            snprintf(text, sizeof(text), "TX ERROR %s", powerName);
-        else if (paused)
-            snprintf(text, sizeof(text), "TX PAUSED %s", powerName);
-        else if (warning)
-            snprintf(text, sizeof(text), "ACK LATE %s", powerName);
-        else if (linkActive && statsValid)
-            snprintf(text, sizeof(text), "A%u%% R%lu %s", unsigned(ackPercent),
-                     static_cast<unsigned long>(retriesLastSecond), powerName);
-        else if (!linkActive && statsValid)
-            snprintf(text, sizeof(text), "ACK LOST R%lu %s",
-                     static_cast<unsigned long>(retriesLastSecond), powerName);
-        else
-            snprintf(text, sizeof(text), "%s R-- %s", linkActive ? "A--" : "ACK LOST", powerName);
+        const bool known=radio.rcKnown(now);
+        const uint8_t pct=radio.linkQualityPercent;
+        const uint16_t color=paused || radio.driverFault ? ST77XX_RED :
+            !known || radio.rcStale(now) ? ST77XX_YELLOW :
+            pct>=95 ? ST77XX_GREEN : pct>=70 ? ST77XX_YELLOW : ST77XX_RED;
+        tft.fillRect(88, 1, 120, 10, ST77XX_BLACK);
+        tft.setTextColor(color, ST77XX_BLACK);
+        char text[24];
+        if (radio.driverFault) snprintf(text,sizeof(text),"TX ERROR");
+        else if (paused) snprintf(text,sizeof(text),"TX PAUSED");
+        else if (!known) snprintf(text,sizeof(text),"RC ?");
+        else snprintf(text,sizeof(text),"RC %u%%",unsigned(pct));
         drawCenteredText(text, 88, 2, 120, 1);
     }
 
@@ -305,18 +294,18 @@ namespace
         tft.print(batteryText);
     }
 
-    void drawArmStatus(bool armEnabled, bool fresh, bool armed, bool imuValid)
+    void drawArmStatus(bool armEnabled, bool seen, bool fresh, bool armed, bool imuValid)
     {
         constexpr int16_t ARM_X = 109;
         constexpr int16_t ARM_W = 88;
         tft.fillRect(ARM_X, STATUS_Y + 1, ARM_W, STATUS_H - 2, ST77XX_BLACK);
-        tft.setTextColor(fresh && !imuValid ? ST77XX_RED : ST77XX_WHITE, ST77XX_BLACK);
-        drawCenteredText(fresh && !imuValid ? (armEnabled ? "SW ON  IMU!" : "SW OFF  IMU!")
+        tft.setTextColor(seen && !imuValid ? (fresh ? ST77XX_RED : ST77XX_YELLOW) : ST77XX_WHITE, ST77XX_BLACK);
+        drawCenteredText(seen && !imuValid ? (armEnabled ? "SW ON  IMU!" : "SW OFF  IMU!")
                                             : (armEnabled ? "SW ON" : "SW OFF"),
                          ARM_X, STATUS_Y + 3, ARM_W, 1);
         tft.setTextColor(!fresh ? ST77XX_YELLOW : armed || armEnabled ? ST77XX_RED : ST77XX_GREEN,
                          ST77XX_BLACK);
-        drawCenteredText(!fresh ? "FC ?" : armed ? "FC ARM" : "DISARM", ARM_X, STATUS_Y + 13, ARM_W, 2);
+        drawCenteredText(!seen ? "FC ?" : armed ? "FC ARM" : "DISARM", ARM_X, STATUS_Y + 13, ARM_W, 2);
     }
 
     void drawModeStatus(FlightMode mode,bool active=true)
@@ -363,6 +352,20 @@ namespace
         const auto status = TelemetryUdp::wifiState();
         const int8_t selected = TelemetryUdp::selectedNetwork();
         const bool locked = state.inputs.armEnabled || state.radio.droneArmed;
+        static int previousMode=-2;
+        static bool previousRequest=false;
+        const int mode=TelemetryStatus::uiFresh(state.radio,now) &&
+            (state.radio.uiSensorFlags&RcProtocol::UI_MODE_PRESENT)
+            ? int(bool(state.radio.uiSensorFlags&RcProtocol::UI_TUNE_STREAM)) : -1;
+        if(force || previousMode!=mode || previousRequest!=state.tuneRequested){
+            previousMode=mode;
+            previousRequest=state.tuneRequested;
+            drawButton(btnTune,state.tuneRequested?"TUNE ON":"TUNE OFF",
+                       state.tuneRequested?0x0320:ST77XX_BLUE,ST77XX_WHITE,2);
+            tft.fillRect(110,2,146,30,ST77XX_BLACK);
+            tft.setTextColor(mode==int(state.tuneRequested)?ST77XX_GREEN:ST77XX_YELLOW,ST77XX_BLACK);
+            drawCenteredText(mode<0?"FC ?":mode?"FC TUNE":"FC BASIC",110,11,146,2);
+        }
         const String ip = TelemetryUdp::localAddress();
         const String pc = selected >= 0 ? TelemetryUdp::computerAddress(selected) : "";
         if (!force && status == previousState && selected == previousSelection &&
@@ -407,7 +410,8 @@ namespace
             drawCenteredText("UDP / WEB CHI BAT KHI CO WIFI", 0, 202, SCREEN_W, 1);
         }
         tft.setTextColor(locked ? ST77XX_RED : ST77XX_WHITE, ST77XX_BLACK);
-        drawCenteredText(locked ? "DISARM DE CHON MANG" : "CHAM TEN MANG DE KET NOI", 0, 228, SCREEN_W, 1);
+        drawCenteredText(locked ? "DISARM DE DOI CHE DO" : state.tuneRequested ?
+            "CHAM TEN MANG DE KET NOI" : "BAT TUNE DE CHON WIFI", 0, 228, SCREEN_W, 1);
     }
 
     void drawWifiScreen(const ControllerState& state)
@@ -415,7 +419,6 @@ namespace
         tft.fillScreen(ST77XX_BLACK);
         tft.setTextWrap(false);
         tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
-        drawCenteredText("CHON WIFI", 8, 12, 240, 2);
         drawButton(btnBackWifi, "BACK", ST77XX_BLUE, ST77XX_WHITE, 1);
         tft.drawFastHLine(0, 36, SCREEN_W, ST77XX_WHITE);
         drawWifiStatus(state, true);
@@ -432,14 +435,17 @@ namespace
         {110, 68, 98, "D START", "m", ST77XX_YELLOW}
     };
     char lastCardText[7][24] = {};
+    uint16_t lastCardColor[7] = {};
 
     void drawFlightValue(uint8_t index, const char* value, uint16_t color=0)
     {
-        if (strcmp(lastCardText[index], value) == 0) return;
+        const uint16_t actualColor=color ? color : flightCards[index].color;
+        if (strcmp(lastCardText[index], value) == 0 && lastCardColor[index]==actualColor) return;
+        lastCardColor[index]=actualColor;
         snprintf(lastCardText[index], sizeof(lastCardText[index]), "%s", value);
         const FlightCard& c = flightCards[index];
         tft.fillRect(c.x + 2, c.y + 17, c.w - 4, 26, ST77XX_BLACK);
-        tft.setTextColor(color ? color : c.color, ST77XX_BLACK);
+        tft.setTextColor(actualColor, ST77XX_BLACK);
         uint8_t size = index < 3 ? 3 : 2;
         while (size > 1 && strlen(value) * 6 * size > static_cast<unsigned>(c.w - 8)) --size;
         drawCenteredText(value, c.x, c.y + 18, c.w, size);
@@ -459,8 +465,8 @@ namespace
             return;
         }
         char text[24];
-        const char* format=index==0 ? "%s%.0f" : index==1 ? "%s%+.1f" : "%s%.1f";
-        snprintf(text,sizeof(text),format,fresh ? "" : "OLD ",value);
+        const char* format=index==0 ? "%.0f" : index==1 ? "%+.1f" : "%.1f";
+        snprintf(text,sizeof(text),format,value);
         drawFlightValue(index,text,fresh ? 0 : ST77XX_YELLOW);
     }
 
@@ -522,10 +528,9 @@ void DisplayUI::update(ControllerState& state)
     static uint32_t lastUpdateTime = 0;
     static bool wasTouched = false;
     static uint32_t lastSlowUpdate=0;
-    static bool previousActive=false, previousWarning=false, previousStats=false, previousPowerValid=false;
+    static bool previousKnown=false, previousStale=false, previousPowerValid=false;
     static bool previousPaused=false, previousFault=false;
-    static uint32_t previousRetries=0;
-    static uint8_t previousPercent=0, previousLevel=0;
+    static uint8_t previousPercent=0;
     static int32_t previousVoltage=0, previousCurrent=0;
     static ControllerInputState lastInputs;
     int16_t tx = 0, ty = 0;
@@ -549,6 +554,13 @@ void DisplayUI::update(ControllerState& state)
         }
         if (pressed && !state.inputs.armEnabled && !state.radio.droneArmed)
         {
+            if(btnTune.contains(tx,ty)){
+                if(!state.tuneRequested) state.tuneRequested=true;
+                else if(TelemetryUdp::turnOff()) state.tuneRequested=false;
+                drawWifiStatus(state,true);
+                return;
+            }
+            if(!state.tuneRequested) return;
             for (uint8_t i = 0; i < TelemetryUdp::networkCount() && i < 4; ++i)
             {
                 if (wifiRows[i].contains(tx, ty))
@@ -578,10 +590,11 @@ void DisplayUI::update(ControllerState& state)
     }
     const bool redraw = forceRedrawMain;
     const bool paused=state.radio.txPaused(now);
-    const bool ackChanged=paused!=previousPaused || state.radio.driverFault!=previousFault ||
-                          state.radio.linkActive!=previousActive ||
-                          state.radio.ackWarning!=previousWarning;
-    if (!redraw && !ackChanged && now - lastUpdateTime < DISPLAY_UPDATE_INTERVAL_MS) return;
+    const bool known=state.radio.rcKnown(now);
+    const bool stale=known && state.radio.rcStale(now);
+    const bool linkChanged=paused!=previousPaused || state.radio.driverFault!=previousFault ||
+                           known!=previousKnown || stale!=previousStale;
+    if (!redraw && !linkChanged && now - lastUpdateTime < DISPLAY_UPDATE_INTERVAL_MS) return;
     lastUpdateTime = now;
     if (redraw) { drawStaticLayout(); forceRedrawMain = false; }
     const RadioState& r = state.radio;
@@ -595,19 +608,14 @@ void DisplayUI::update(ControllerState& state)
         previousVoltage=r.droneBatteryMillivolts;
         previousCurrent=r.droneCurrentMilliamps;
     }
-    if (redraw || ackChanged || r.ackSuccessPercent!=previousPercent ||
-        r.linkStatsValid!=previousStats || r.retriesLastSecond!=previousRetries ||
-        r.radioPowerLevel!=previousLevel)
+    if (redraw || linkChanged || r.linkQualityPercent!=previousPercent)
     {
-        drawLinkIndicator(r,paused);
+        drawLinkIndicator(r,paused,now);
         previousPaused=paused;
         previousFault=r.driverFault;
-        previousActive=r.linkActive;
-        previousWarning=r.ackWarning;
-        previousPercent=r.ackSuccessPercent;
-        previousStats=r.linkStatsValid;
-        previousRetries=r.retriesLastSecond;
-        previousLevel=r.radioPowerLevel;
+        previousKnown=known;
+        previousStale=stale;
+        previousPercent=r.linkQualityPercent;
     }
     // SAT/FIX belongs to the frequent UIT4 status snapshot. Native GPS
     // position/time/accuracy packets retain their own TTL for UDP consumers.
@@ -686,11 +694,13 @@ void DisplayUI::update(ControllerState& state)
         drawBatteryStatus(state.inputs.batteryPercent, state.inputs.batteryVoltage);
     // The physical switch alone does not confirm the aircraft is armed.
     const bool fcFresh=TelemetryStatus::imuFresh(r,now);
+    const bool fcSeen=r.tuneTelemetryValid || r.lastTuneTelemetryTimeMs!=0;
     const bool imuValid=(r.imuTelemetry.statusFlags&RcProtocol::STATE_IMU_VALID)!=0;
     static uint8_t previousFc=0;
-    const uint8_t fc=fcFresh ? (1U | (r.droneArmed?2U:0U) | (imuValid?4U:0U)) : 0U;
+    const uint8_t fc=(fcSeen?1U:0U) | (fcFresh?2U:0U) |
+        (fcSeen && r.droneArmed?4U:0U) | (fcSeen && imuValid?8U:0U);
     if (redraw || fc!=previousFc || state.inputs.armEnabled!=lastInputs.armEnabled)
-        drawArmStatus(state.inputs.armEnabled,fcFresh,r.droneArmed,imuValid);
+        drawArmStatus(state.inputs.armEnabled,fcSeen,fcFresh,r.droneArmed,imuValid);
     previousFc=fc;
     const bool posActive=TelemetryStatus::imuFresh(r,now)&&(r.imuTelemetry.statusFlags&RcProtocol::STATE_POS_HOLD);
     static bool lastPosActive=false;

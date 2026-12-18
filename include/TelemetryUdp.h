@@ -15,6 +15,7 @@ namespace TelemetryUdp
 
     // Reset to OFF, without attempting any network. main.cpp stays unchanged.
     void begin();
+    bool turnOff();
     void update(RadioState& radio);
 
     // Request only; connection progress is handled by update(), without a wait loop.

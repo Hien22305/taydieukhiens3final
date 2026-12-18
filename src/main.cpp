@@ -29,6 +29,7 @@ struct Settings {
     ImuTuningState imu;
     PositionTuningState position;
     AltitudeTuningState altitude;
+    bool tuneRequested;
 };
 
 // Network and display share preferences, WiFi and UI state. Neither real-time
@@ -40,7 +41,7 @@ SemaphoreHandle_t uiLock, snapshotLock;
 
 void publishSettings()
 {
-    Settings s{ui.imuTuning, ui.positionTuning, ui.altitudeTuning};
+    Settings s{ui.imuTuning, ui.positionTuning, ui.altitudeTuning,ui.tuneRequested};
     xQueueOverwrite(settingsBox, &s);
 }
 
@@ -101,6 +102,7 @@ void radioTask(void*)
             last=(elapsed==interval+1) ? last+interval : now;
             xQueuePeek(pilotBox,&p,0);
             xQueuePeek(settingsBox,&tuning,0);
+            radio.tuneRequested=tuning.tuneRequested;
             const uint32_t ms=millis();
             launch=p.samples && ms-p.sampleMs<40 && ms-p.switchMs<40;
             if (!launch) ++radio.staleInputSlots;
@@ -167,7 +169,8 @@ void csvTask(void*)
         "ack_age_ms,ui_total,ui_seq,ui_age_ms,ui_max_gap_ms,ui_flags_hex,alt_valid,alt_cm,"
         "alt_invalid_total,ui_timeout_total,tx_max_gap_us,tx_max_completion_us,late_total,"
         "missed_total,stale_input_total,driver_error_total,"
-        "adc_avg_us_1s,adc_max_us,input_max_gap_us,input_overrun_total";
+        "adc_avg_us_1s,adc_max_us,input_max_gap_us,input_overrun_total,tune_requested,tune_fc,"
+        "rc_pct,rc_report_age_ms,fc_rc_received,fc_rc_missing,fc_rc_max_gap_ms,fc_rc_span_ms";
     bool needHeader=true, uartHeader=true;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -192,7 +195,7 @@ void csvTask(void*)
         const int n=snprintf(row,sizeof row,
             "%u,%u,%u,%u,%u,%d,%u,%u,%u,%u,"
             "%u,%u,%u,%u,%u,%u,%d,%u,%u,%d,%u,%04X,%u,%s,"
-            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u,%u,%u,%u\r\n",
             now,r.uiFcMs,unsigned(WiFi.status()==WL_CONNECTED),r.rcHz,r.inputHz,
             r.linkStatsValid?int(r.ackSuccessPercent):-1,r.retriesLastSecond,r.radioPowerLevel,
             r.rcStarts,r.configStarts,r.txOkCount,r.txFailCount,r.retryTotal,r.ackEmpty,
@@ -200,7 +203,13 @@ void csvTask(void*)
             r.uiReceived,r.telemetrySequence,r.uiReceived?int(now-r.lastTelemetryTimeMs):-1,
             r.uiMaxGapMs,r.uiSensorFlags,unsigned(valid),altitude,r.uiInvalidAlt,r.uiExpired,
             r.txMaxGapUs,r.txMaxCompletionUs,r.lateSlots,r.missedSlots,r.staleInputSlots,r.driverErrors,
-            r.adcAvgUs,r.adcMaxUs,r.inputMaxGapUs,r.inputOverruns);
+            r.adcAvgUs,r.adcMaxUs,r.inputMaxGapUs,r.inputOverruns,unsigned(r.tuneRequested),
+            TelemetryStatus::uiFresh(r,now) && (r.uiSensorFlags&RcProtocol::UI_MODE_PRESENT)
+                ? int(bool(r.uiSensorFlags&RcProtocol::UI_TUNE_STREAM)) : -1,
+            r.rcKnown(now)?int(r.linkQualityPercent):-1,
+            r.rcReport.magic?int(now-r.rcReportMs):-1,
+            unsigned(r.rcReport.received),unsigned(r.rcReport.missing),
+            unsigned(r.rcReport.maxGapMs),unsigned(r.rcReport.spanMs));
         if(n>0 && size_t(n)<sizeof row) {
             Serial0.write((const uint8_t*)row,n);
             if(usb) Serial.write((const uint8_t*)row,n);

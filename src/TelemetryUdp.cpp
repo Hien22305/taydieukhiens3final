@@ -230,6 +230,17 @@ void TelemetryUdp::begin()
     loadComputerAddresses();
 }
 
+bool TelemetryUdp::turnOff()
+{
+    stopUdp();
+    selectedProfile=-1;
+    connectedBefore=false;
+    wifiPhase=WifiPhase::Idle;
+    const bool off=WiFi.mode(WIFI_OFF);
+    connectionState=off ? WifiState::Off : WifiState::Failed;
+    return off;
+}
+
 bool TelemetryUdp::connectNetwork(uint8_t index)
 {
     if (index >= networkCount()) return false;

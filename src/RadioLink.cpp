@@ -33,10 +33,6 @@ namespace
     constexpr uint32_t PID_RESEND_INTERVAL_MS = 200;
     constexpr uint32_t PID_REFRESH_INTERVAL_MS = 2000;
 
-    uint32_t windowPacketCount = 0;
-    uint32_t windowSuccessCount = 0;
-    uint32_t windowRetrySum = 0;
-    uint32_t lastQualityUpdateMs = 0;
     uint32_t retryDisplayWindowMs = 0, retryDisplaySum = 0;
     uint32_t ackDisplayAttempts = 0, ackDisplaySuccesses = 0;
     uint32_t lastPidSendMs = 0;
@@ -46,24 +42,18 @@ namespace
     // Resend while disarmed even after ACK: a FC reboot loses runtime gains.
     constexpr uint32_t POSITION_REFRESH_INTERVAL_MS = 2000;
 
-    float filteredQuality = 0.0f;
-    bool qualityFilterInitialized = false;
-
     // RC reserved word, shared with the drone RadioLink.cpp only. No packet
     // grows: 0xA500 | PA index (0..3) | one-shot disarm reset request (bit 2).
     constexpr uint16_t POWER_CONTROL_MAGIC = 0xA500U;
     constexpr uint16_t POWER_RESET_FLAG = 0x0004U;
-    // Bench test: keep adaptive level tracking, force every hardware setting to MIN.
+    // Adaptive hardware power levels, from minimum to maximum.
     constexpr uint8_t POWER_LEVELS[] = {
-        RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN
+        RF24_PA_MIN, RF24_PA_LOW, RF24_PA_HIGH, RF24_PA_MAX
     };
-    constexpr uint32_t POWER_WINDOW_MS = 200;
-    constexpr uint8_t POWER_MIN_QUALITY = 70;
     constexpr uint32_t ACK_WARNING_MS = 100;
     constexpr uint32_t POWER_ARM_FRESH_MS = 300;
     constexpr uint32_t POWER_DISARM_CONFIRM_MS = 200;
-    uint8_t powerLevel = 0, powerConsecutiveFailures = 0;
-    uint32_t powerWindowMs = 0, powerAttempts = 0, powerSuccesses = 0, powerRetries = 0;
+    uint8_t powerLevel = 0;
     bool powerResetPending = false, powerResetNeeded = true;
     bool powerHaveArmStatus = false, powerDroneArmed = false;
     uint32_t powerArmFcMs = 0, powerArmReceivedMs = 0;
@@ -71,27 +61,11 @@ namespace
     bool powerArmOffTracked = false, powerDisarmConfirming = false;
     uint32_t powerDisarmSinceMs = 0;
 
-    void resetPowerWindow(uint32_t now)
-    {
-        powerWindowMs = now;
-        powerAttempts = powerSuccesses = powerRetries = 0;
-    }
-
-    void setPowerLevel(uint8_t level, uint32_t now)
+    void setPowerLevel(uint8_t level)
     {
         if (level == powerLevel) return;
         powerLevel = level;
         radio.setPALevel(POWER_LEVELS[level]);
-        resetPowerWindow(now);
-    }
-
-    void raisePowerLevel(uint8_t level, uint32_t now)
-    {
-        if (level <= powerLevel) return;
-        // An unsuccessful MIN reset must not keep pulling the drone down
-        // after this transmitter has already escalated to recover the link.
-        powerResetPending = false;
-        setPowerLevel(level, now);
     }
 
     void rememberPowerArmStatus(const RcProtocol::TuneTelemetryPacket& p, uint32_t now)
@@ -125,42 +99,8 @@ namespace
     }
 
     void updateAdaptivePower(uint32_t now, const ControllerInputState& inputs,
-                             bool success, uint8_t retries)
+                             bool success)
     {
-        ++powerAttempts;
-        powerRetries += retries;
-        if (success)
-        {
-            ++powerSuccesses;
-            powerConsecutiveFailures = 0;
-        }
-        else if (powerConsecutiveFailures < 255) ++powerConsecutiveFailures;
-
-        // Only completed RF exchanges are evidence for the PA controller.
-        if (powerConsecutiveFailures >= 2)
-        {
-            raisePowerLevel(3, now);
-            powerDisarmConfirming = false;
-            resetPowerWindow(now);
-            return;
-        }
-
-        if (uint32_t(now - powerWindowMs) >= POWER_WINDOW_MS)
-        {
-            if (powerAttempts >= 10)
-            {
-                // Same 60% delivery + 40% retry metric as the TFT, without
-                // its one-second window or extra low-pass smoothing.
-                const float successPercent = 100.0f * powerSuccesses / powerAttempts;
-                const float retryPercent = 100.0f *
-                    (1.0f - float(powerRetries) / (float(powerAttempts) * MAX_RETRY_COUNT));
-                const float quality = successPercent * 0.60f + retryPercent * 0.40f;
-                if (quality < POWER_MIN_QUALITY && powerLevel < 3)
-                    raisePowerLevel(uint8_t(powerLevel + 1), now);
-            }
-            resetPowerWindow(now);
-        }
-
         const bool armFresh = powerHaveArmStatus &&
             uint32_t(now - powerArmReceivedMs) < POWER_ARM_FRESH_MS;
         if (armFresh && powerDroneArmed)
@@ -185,8 +125,7 @@ namespace
 
         // Once per disarm cycle, with several advancing IMU1 confirmations.
         // The drone independently checks actual armed + the incoming switch.
-        setPowerLevel(0, now);
-        resetPowerWindow(now);
+        setPowerLevel(0);
         powerResetPending = true;
         powerResetNeeded = powerDisarmConfirming = false;
     }
@@ -213,14 +152,6 @@ namespace
         return 0;
     }
 
-    void resetQualityWindow(uint32_t now)
-    {
-        windowPacketCount = 0;
-        windowSuccessCount = 0;
-        windowRetrySum = 0;
-        lastQualityUpdateMs = now;
-    }
-
     void updateLinkDisplayStatistics(uint32_t now, bool success,
                                      uint8_t retries, RadioState& state)
     {
@@ -239,60 +170,25 @@ namespace
         retryDisplayWindowMs = now;
     }
 
-    void updateLinkQuality(uint32_t now, RadioState& state)
+    bool acceptRcReport(const RcProtocol::RcLinkReport& p, uint32_t now, RadioState& state)
     {
-        if (!state.linkActive || now - state.lastAckMs >= LINK_LOST_TIMEOUT_MS)
-        {
-            state.linkActive = false;
-            state.linkQualityPercent = 0;
-            state.signalBars = 0;
-            filteredQuality = 0.0f;
-            qualityFilterInitialized = false;
-            resetQualityWindow(now);
-            return;
-        }
-
-        state.linkActive = true;
-        if (now - lastQualityUpdateMs < QUALITY_WINDOW_MS) return;
-        if (windowPacketCount == 0)
-        {
-            resetQualityWindow(now);
-            return;
-        }
-
-        const float successPercent =
-            static_cast<float>(windowSuccessCount) /
-            static_cast<float>(windowPacketCount) * 100.0f;
-
-        const float averageRetry =
-            static_cast<float>(windowRetrySum) /
-            static_cast<float>(windowPacketCount);
-
-        float retryQuality = 100.0f *
-            (1.0f - averageRetry / static_cast<float>(MAX_RETRY_COUNT));
-        retryQuality = constrain(retryQuality, 0.0f, 100.0f);
-
-        const float rawQuality = constrain(
-            successPercent * 0.60f + retryQuality * 0.40f,
-            0.0f,
-            100.0f
-        );
-
-        if (!qualityFilterInitialized)
-        {
-            filteredQuality = rawQuality;
-            qualityFilterInitialized = true;
-        }
-        else
-        {
-            filteredQuality = filteredQuality * 0.75f + rawQuality * 0.25f;
-        }
-
-        state.linkQualityPercent = static_cast<uint8_t>(
-            constrain(lroundf(filteredQuality), 0L, 100L)
-        );
-        state.signalBars = qualityToBars(state.linkQualityPercent);
-        resetQualityWindow(now);
+        const uint32_t expected=uint32_t(p.received)+p.missing;
+        if (p.targetLevel>3 || p.valid>1 || p.ageMs>=150U ||
+            (p.valid && (!p.received || p.spanMs<1000U || p.spanMs>2000U))) return false;
+        // Discard queued reports from an old session or a stalled return path.
+        const uint32_t behind=state.txSequence-1U-p.lastSequence;
+        if (behind>150U/AppConfig::RADIO_SEND_INTERVAL_MS) return true;
+        if (state.rcReport.magic && now-state.rcReportMs<1000U &&
+            int32_t(p.lastSequence-state.rcReport.lastSequence)<=0) return true;
+        state.rcReport=p;
+        state.rcReportMs=now;
+        state.linkQualityPercent=p.valid ? (100U*p.received+expected/2)/expected : 0;
+        state.signalBars=qualityToBars(state.linkQualityPercent);
+        // Only the FC evaluates RC gaps/loss. Let disarm reset finish first.
+        if (!powerResetPending && powerResetNeeded && p.targetLevel>powerLevel)
+            setPowerLevel(p.targetLevel);
+        state.radioPowerLevel=powerLevel;
+        return true;
     }
 
     void clearTelemetry(RadioState& state)
@@ -635,6 +531,11 @@ namespace
 
         uint32_t magic = 0;
         memcpy(&magic, raw, sizeof(magic));
+        if (magic==RcProtocol::RC_LINK_MAGIC && payloadSize==sizeof(RcProtocol::RcLinkReport)) {
+            RcProtocol::RcLinkReport report;
+            memcpy(&report,raw,sizeof(report));
+            return acceptRcReport(report,now,state);
+        }
         if(magic==PosWaitDebug::MAGIC&&payloadSize==sizeof(PosWaitDebug::Fragment)){
             PosWaitDebug::Fragment p{};memcpy(&p,raw,sizeof(p));
             return PosWaitDebugTransport::accept(p,now,state);
@@ -855,7 +756,7 @@ namespace
         txPacket.rollAngleCd = command.rollAngleCd;
         txPacket.rollMountOffsetCd = offsetDegToCd(tuning.rollMountOffsetDeg);
         txPacket.pitchMountOffsetCd = offsetDegToCd(tuning.pitchMountOffsetDeg);
-        txPacket.controlFlags = 0;
+        txPacket.controlFlags = state.tuneRequested ? RcProtocol::CONTROL_FLAG_TUNE_STREAM : 0;
         if (inputs.armEnabled)
         {
             txPacket.controlFlags |= RcProtocol::CONTROL_FLAG_ARM_ENABLE;
@@ -912,7 +813,7 @@ bool RadioLink::begin(RadioState& state)
     clearTelemetry(state);
 
     const uint32_t now = millis();
-    powerLevel = powerConsecutiveFailures = 0;
+    powerLevel = 0;
     retryDisplayWindowMs = now;
     retryDisplaySum = 0;
     tx = PendingTx{};
@@ -923,13 +824,11 @@ bool RadioLink::begin(RadioState& state)
     powerHaveArmStatus = powerDroneArmed = false;
     powerArmOffTracked = powerDisarmConfirming = false;
     powerArmFcMs = powerArmReceivedMs = powerArmSerial = powerCheckedArmSerial = 0;
-    resetPowerWindow(now);
     lastPidSendMs = 0;
     lastPositionSendMs = 0;
     lastAltitudeSendMs = 0;
-    filteredQuality = 0.0f;
-    qualityFilterInitialized = false;
-    resetQualityWindow(now);
+    state.rcReport={};
+    state.rcReportMs=0;
     return true;
 }
 
@@ -1009,12 +908,10 @@ static void finishPacket(RadioState& state,const ControllerInputState& inputs,
     state.lastArc = min(radio.getARC(), MAX_RETRY_COUNT);
     state.retryTotal+=state.lastArc;
     updateLinkDisplayStatistics(now, success, state.lastArc, state);
-    windowPacketCount++;
 
     if (state.lastSendOk)
     {
         state.txOkCount++;
-        windowSuccessCount++;
         state.linkActive = true;
         state.lastAckMs = now;
     }
@@ -1024,9 +921,8 @@ static void finishPacket(RadioState& state,const ControllerInputState& inputs,
         state.lastArc = MAX_RETRY_COUNT;
     }
 
-    windowRetrySum += state.lastArc;
     if (tx.resetRequest && success) powerResetPending = false;
-    updateAdaptivePower(now, inputs, success, state.lastArc);
+    updateAdaptivePower(now, inputs, success);
     state.radioPowerLevel = powerLevel;
 }
 
@@ -1067,7 +963,11 @@ void RadioLink::update(const ControlCommand& command, const ImuTuningState& imuT
         }
     }
     const uint32_t now=millis();
-    updateLinkQuality(now, state);
+    if (now-state.lastAckMs>=LINK_LOST_TIMEOUT_MS) state.linkActive=false;
+    if (!state.rcKnown(now)) {
+        state.rcReport.valid=0;
+        state.signalBars=0;
+    }
     state.ackWarning=state.linkActive && uint32_t(now-state.lastAckMs)>=ACK_WARNING_MS;
     if(launch){
         if(tx.active) ++state.missedSlots;

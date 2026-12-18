@@ -74,6 +74,7 @@ struct PositionTuningState
 };
 struct RadioState
 {
+    bool tuneRequested=false;
     // Local diagnostics. None of these fields are part of the RF wire format.
     uint32_t txMaxGapUs=0, txMaxCompletionUs=0, missedSlots=0, lateSlots=0;
     uint32_t driverErrors=0, staleInputSlots=0, rcStarts=0, configStarts=0;
@@ -183,7 +184,13 @@ struct RadioState
     uint8_t ackSuccessPercent = 0; // Successful ACK exchanges / all sends, after retries
     bool linkStatsValid = false; // First complete ~1 s measurement window is ready
     uint8_t radioPowerLevel = 0; // Local transmitter: 0=MI, 1=LO, 2=HI, 3=MA
-    uint8_t linkQualityPercent = 0;
+    uint8_t linkQualityPercent = 0; // FC reception, never inferred from ACKs
+    RcProtocol::RcLinkReport rcReport{};
+    uint32_t rcReportMs=0;
+    bool rcKnown(uint32_t now) const {
+        return rcReport.valid && now-rcReportMs<1000U;
+    }
+    bool rcStale(uint32_t now) const { return now-rcReportMs>=500U; }
     uint8_t signalBars = 0;
     uint32_t txSequence = 0;
     uint32_t txOkCount = 0;
@@ -331,6 +338,7 @@ struct ControllerInputState
 
 struct ControllerState
 {
+    bool tuneRequested=false;
     GimbalState gimbal;
     ControlCommand command;
     ImuTuningState imuTuning;
