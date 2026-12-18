@@ -318,6 +318,7 @@ void TelemetryUdp::update(RadioState& r){
     const uint8_t valid=(fast?1:0)|(gps?2:0)|(diag?4:0)|(applied?8:0)|(dbg?16:0);
     if(!forceUdpSend&&sent&&valid==lastValid&&(!gpsDiagnostics||c.fcMs==lastGpsDiagnostic)&&(!fast||f.fcMs==lastFast)&&(!gps||g.sequence==lastGps)&&
        (!diag||d.fcMs==lastDiag)&&(!dbg||w.sequence==lastDebugSequence)&&(!applied||t.revision==lastRevision)&&uint32_t(now-lastHeartbeat)<1000)return;
+    lastUdpSendMs=now; // Bound failed send attempts too.
     char frame[1400];size_t used=2;frame[0]='/';frame[1]='*';bool overflow=false;
     bool first=true;
     const auto out=[&](double v,uint8_t precision=3){
@@ -374,7 +375,7 @@ void TelemetryUdp::update(RadioState& r){
     frame[used++]='*';frame[used++]='/';frame[used++]='\n';
     if(!udp.beginPacket(computerAddress(static_cast<uint8_t>(selectedProfile)),localPort))return;
     const bool complete=udp.write(reinterpret_cast<const uint8_t*>(frame),used)==used;
-    if(udp.endPacket()==1&&complete){forceUdpSend=false;lastUdpSendMs=lastHeartbeat=now;sent=true;lastValid=valid;
+    if(udp.endPacket()==1&&complete){forceUdpSend=false;lastHeartbeat=now;sent=true;lastValid=valid;
         lastDebugSequence=dbg?w.sequence:0;
         lastGpsDiagnostic=gpsDiagnostics?c.fcMs:0;lastFast=fast?f.fcMs:0;lastGps=gps?g.sequence:0;lastDiag=diag?d.fcMs:0;lastRevision=applied?t.revision:0;}
 }

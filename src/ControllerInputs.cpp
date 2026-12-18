@@ -12,7 +12,7 @@ namespace
     // ========================================================
 
     constexpr uint32_t BATTERY_UPDATE_INTERVAL_MS =
-        100;
+        500;
 
     constexpr uint8_t BATTERY_SAMPLE_COUNT =
         12;
@@ -37,9 +37,8 @@ namespace
 
 
     // Lọc EMA điện áp.
-    // Cập nhật 10 Hz, alpha 0.10 tương đối mượt.
     constexpr float BATTERY_FILTER_ALPHA =
-        0.10f;
+        0.41f; // Same time constant as 0.10 at 10 Hz.
 
 
     // ========================================================
@@ -211,43 +210,28 @@ namespace
     }
 
 
-    float readBatteryVoltage()
+    bool readBatteryVoltage(uint32_t nowMs,float& voltage)
     {
-        uint32_t sumMillivolts = 0;
-
-
-        for (
-            uint8_t i = 0;
-            i < BATTERY_SAMPLE_COUNT;
-            i++
-        )
-        {
-            sumMillivolts +=
-                analogReadMilliVolts(
-                    Pins::BATTERY_ADC
-                );
-
-
-            delayMicroseconds(
-                80
-            );
+        static uint32_t sumMillivolts=0;
+        static uint8_t samples=0;
+        const uint32_t elapsed=nowMs-lastBatteryUpdateMs;
+        // Only startup may take a full burst. Spread later conversions over
+        // the battery interval so they cannot occupy a complete input tick.
+        while (samples<BATTERY_SAMPLE_COUNT) {
+            if (elapsed < (samples+1U)*(BATTERY_UPDATE_INTERVAL_MS/(BATTERY_SAMPLE_COUNT+1U)))
+                return false;
+            sumMillivolts+=analogReadMilliVolts(Pins::BATTERY_ADC);
+            ++samples;
+            if (batteryFilterInitialized) break;
+            delayMicroseconds(80);
         }
-
-
-        const float adcVoltage =
-            (
-                sumMillivolts /
-                static_cast<float>(
-                    BATTERY_SAMPLE_COUNT
-                )
-            ) /
-            1000.0f;
-
-
-        return
-            adcVoltage *
-            BATTERY_DIVIDER_SCALE *
-            BATTERY_CALIBRATION;
+        if (samples<BATTERY_SAMPLE_COUNT || elapsed<BATTERY_UPDATE_INTERVAL_MS) return false;
+        voltage=sumMillivolts * BATTERY_DIVIDER_SCALE * BATTERY_CALIBRATION /
+                (1000.0f*BATTERY_SAMPLE_COUNT);
+        lastBatteryUpdateMs+=elapsed/BATTERY_UPDATE_INTERVAL_MS*BATTERY_UPDATE_INTERVAL_MS;
+        sumMillivolts=0;
+        samples=0;
+        return true;
     }
 }
 
@@ -367,21 +351,8 @@ void ControllerInputs::update(
             : FlightMode::AltitudeHold;
 
 
-    if (
-        nowMs - lastBatteryUpdateMs <
-        BATTERY_UPDATE_INTERVAL_MS
-    )
-    {
-        return;
-    }
-
-
-    lastBatteryUpdateMs =
-        nowMs;
-
-
-    const float measuredVoltage =
-        readBatteryVoltage();
+    float measuredVoltage;
+    if (!readBatteryVoltage(nowMs,measuredVoltage)) return;
 
 
     if (!batteryFilterInitialized)

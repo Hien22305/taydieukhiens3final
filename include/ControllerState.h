@@ -74,6 +74,18 @@ struct PositionTuningState
 };
 struct RadioState
 {
+    // Local diagnostics. None of these fields are part of the RF wire format.
+    uint32_t txMaxGapUs=0, txMaxCompletionUs=0, missedSlots=0, lateSlots=0;
+    uint32_t driverErrors=0, staleInputSlots=0, rcStarts=0, configStarts=0;
+    uint32_t lastAckMs=0, lastPayloadMs=0, inputMaxGapUs=0;
+    uint32_t ackEmpty=0, ackWithData=0, payloadRejected=0, retryTotal=0;
+    uint32_t uiReceived=0, uiInvalidAlt=0, uiExpired=0, uiMaxGapMs=0, uiFcMs=0;
+    uint16_t rcHz=0, inputHz=0;
+    uint32_t adcAvgUs=0, adcMaxUs=0, inputOverruns=0;
+    bool ackWarning=false, driverFault=false;
+    bool txPaused(uint32_t now) const {
+        return (!rcStarts && !configStarts) || uint32_t(now-lastSendTimeMs)>=40;
+    }
     struct CompactStage {
         uint8_t bytes[120]{};uint16_t id=0;uint8_t mask=0;
         uint32_t startMs=0,captureMs=0;bool active=false;

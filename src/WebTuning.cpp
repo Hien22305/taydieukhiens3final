@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 #include "WebTuning.h"
+#include "Pins.h"
 #include "TelemetryUdp.h"
 
 namespace
@@ -60,6 +61,7 @@ namespace
     bool tuningAllowed()
     {
         return controllerState != nullptr &&
+               digitalRead(Pins::BUTTON_ARM) != LOW &&
                !controllerState->inputs.armEnabled &&
                !controllerState->radio.droneArmed;
     }
@@ -304,7 +306,7 @@ namespace
         const auto& r = controllerState->radio;
 
         String json;
-        json.reserve(1200);
+        json.reserve(1850);
         json += "{\"ok\":";
         json += ok ? "true" : "false";
         json += ",\"error\":\"";
@@ -361,6 +363,26 @@ namespace
 
         json += ",\"link\":";
         json += r.linkActive ? "true" : "false";
+        json += ",\"ackWarning\":";
+        json += r.ackWarning ? "true" : "false";
+        json += ",\"txPaused\":";
+        json += r.txPaused(millis()) ? "true" : "false";
+        json += ",\"driverFault\":";
+        json += r.driverFault ? "true" : "false";
+        json += ",\"rcHz\":" + String(r.rcHz);
+        json += ",\"inputHz\":" + String(r.inputHz);
+        json += ",\"txMaxGapUs\":" + String(r.txMaxGapUs);
+        json += ",\"inputMaxGapUs\":" + String(r.inputMaxGapUs);
+        json += ",\"txMaxCompletionUs\":" + String(r.txMaxCompletionUs);
+        json += ",\"missedSlots\":" + String(r.missedSlots);
+        json += ",\"lateSlots\":" + String(r.lateSlots);
+        json += ",\"txOk\":" + String(r.txOkCount);
+        json += ",\"txFail\":" + String(r.txFailCount);
+        json += ",\"radioPowerLevel\":" + String(r.radioPowerLevel);
+        json += ",\"staleInputSlots\":" + String(r.staleInputSlots);
+        json += ",\"driverErrors\":" + String(r.driverErrors);
+        json += ",\"ackAgeMs\":" + String(r.txOkCount ? uint32_t(millis()-r.lastAckMs) : UINT32_MAX);
+        json += ",\"payloadAgeMs\":" + String(r.lastPayloadMs ? uint32_t(millis()-r.lastPayloadMs) : UINT32_MAX);
         json += ",\"telemetry\":";
         json += r.telemetryValid ? "true" : "false";
         json += ",\"pitch\":" + String(r.dronePitchDeg, 2);
@@ -485,16 +507,22 @@ namespace
 <div class="card"><h2>POSITION HOLD</h2><div class="grid4"><div><label>Kp Pos XY</label><input id="poskp" type="number" min="0" max="10" step="0.01"></div><div><label>Kp Vel XY</label><input id="velkp" type="number" min="0" max="10" step="0.01"></div><div><label>Kp Pilot Vel XY</label><input id="pvelkp" type="number" min="0" max="10" step="0.01"></div><div><label>Ki Vel XY</label><input id="velki" type="number" min="0" max="10" step="0.0001"></div><div><label>Kd Vel XY</label><input id="velkd" type="number" min="0" max="10" step="0.0001"></div><div><label>K Brake XY</label><input id="brakek" type="number" min="0" max="10" step="0.01"></div></div><div class="muted" style="margin-top:10px">Kd Vel XY tác động vào nhánh D dùng gia tốc ngang IMU; bằng 0 là tắt nhánh D.</div></div>
 <div class="card"><h2>ALTITUDE HOLD</h2><div class="grid4"><div><label>Kp vị trí Z</label><input id="zkp" type="number" min="0" max="15" step="0.001"></div><div><label>Kp vận tốc Z</label><input id="zvkp" type="number" min="0" max="20" step="0.001"></div><div><label>Ki vận tốc Z</label><input id="zvki" type="number" min="0" max="50" step="0.001"></div><div><label>Kd vận tốc Z</label><input id="zvkd" type="number" min="0" max="5" step="0.001"></div><div><label>Hệ số PI khi dùng baro</label><input id="zpi" type="number" min="0" max="2" step="0.001"></div><div><label>Hệ số D khi dùng baro</label><input id="zd" type="number" min="0" max="4" step="0.001"></div></div><div class="muted" style="margin-top:10px">PI nhân Kp vị trí, Kp vận tốc và Ki. D nhân Kd. Hai hệ số hòa dần khi chuyển sang baro; vẫn áp dụng khi laser không được dùng.</div></div>
 <div class="card"><button class="apply" onclick="sendValue('/apply')">Apply</button><button class="save" onclick="sendValue('/save')">Save flash</button><button class="default" onclick="sendDefault()">Default</button><div class="msg" id="msg"></div><p class="note">Apply: thử trong RAM. Save flash: lưu vĩnh viễn trên ESP32-S3. STM32 giữ PID + Position Hold + Altitude Hold gains trong RAM và nhận lại từ tay điều khiển sau khi bật nguồn.</p></div>
-<div class="card"><div class="row"><span>Liên kết nRF</span><b id="link">--</b></div><div class="row"><span>Telemetry</span><b id="telemetry">--</b></div><div class="row"><span>ARM</span><b id="armed">--</b></div><div class="row"><span>PID trên STM32</span><b id="pidApplied">--</b></div><div class="row"><span>PID revision web / drone</span><b id="pidRev">--</b></div><div class="row"><span>Position trên STM32</span><b id="positionApplied">--</b></div><div class="row"><span>Position revision web / drone</span><b id="positionRev">--</b></div><div class="row"><span>ALT trên STM32</span><b id="altitudeApplied">--</b></div><div class="row"><span>ALT revision web / drone</span><b id="altitudeRev">--</b></div><div class="row"><span>Pitch thực</span><span class="value" id="realPitch">--</span></div><div class="row"><span>Roll thực</span><span class="value" id="realRoll">--</span></div><div class="row"><span>Yaw rate</span><span class="value" id="realYaw">--</span></div><div class="muted" id="ip"></div></div>
+<div class="card"><div class="row"><span>ACK nRF</span><b id="link">--</b></div><div class="row"><span>RC / Cần điều khiển</span><b id="radioRates">--</b></div><div class="row"><span>Trễ lịch / Lỡ lượt phát</span><b id="radioGaps">--</b></div><div class="row"><span>Telemetry</span><b id="telemetry">--</b></div><div class="row"><span>ARM</span><b id="armed">--</b></div><div class="row"><span>PID trên STM32</span><b id="pidApplied">--</b></div><div class="row"><span>PID revision web / drone</span><b id="pidRev">--</b></div><div class="row"><span>Position trên STM32</span><b id="positionApplied">--</b></div><div class="row"><span>Position revision web / drone</span><b id="positionRev">--</b></div><div class="row"><span>ALT trên STM32</span><b id="altitudeApplied">--</b></div><div class="row"><span>ALT revision web / drone</span><b id="altitudeRev">--</b></div><div class="row"><span>Pitch thực</span><span class="value" id="realPitch">--</span></div><div class="row"><span>Roll thực</span><span class="value" id="realRoll">--</span></div><div class="row"><span>Yaw rate</span><span class="value" id="realYaw">--</span></div><div class="muted" id="ip"></div></div>
 </div><script>
 const ids=['roll','pitch','rrkp','rrki','rrkd','rakp','prkp','prki','prkd','pakp','yrkp','yrki','poskp','velkp','pvelkp','velki','velkd','brakek','zkp','zvkp','zvki','zvkd','zpi','zd'];let initialized=false;
 function fill(d){document.getElementById('roll').value=Number(d.rollOffset).toFixed(2);document.getElementById('pitch').value=Number(d.pitchOffset).toFixed(2);document.getElementById('rrkp').value=Number(d.rrkp).toFixed(3);document.getElementById('rrki').value=Number(d.rrki).toFixed(2);document.getElementById('rrkd').value=Number(d.rrkd).toFixed(5);document.getElementById('rakp').value=Number(d.rakp).toFixed(3);document.getElementById('prkp').value=Number(d.prkp).toFixed(3);document.getElementById('prki').value=Number(d.prki).toFixed(2);document.getElementById('prkd').value=Number(d.prkd).toFixed(5);document.getElementById('pakp').value=Number(d.pakp).toFixed(3);document.getElementById('yrkp').value=Number(d.yrkp).toFixed(3);document.getElementById('yrki').value=Number(d.yrki).toFixed(2);document.getElementById('poskp').value=Number(d.poskp).toFixed(3);document.getElementById('velkp').value=Number(d.velkp).toFixed(3);document.getElementById('pvelkp').value=Number(d.pvelkp).toFixed(3);document.getElementById('velki').value=Number(d.velki).toFixed(4);document.getElementById('velkd').value=Number(d.velkd).toFixed(4);document.getElementById('brakek').value=Number(d.brakek).toFixed(3);document.getElementById('zkp').value=Number(d.zkp).toFixed(3);document.getElementById('zvkp').value=Number(d.zvkp).toFixed(3);document.getElementById('zvki').value=Number(d.zvki).toFixed(3);document.getElementById('zvkd').value=Number(d.zvkd).toFixed(3);document.getElementById('zpi').value=Number(d.zpi).toFixed(3);document.getElementById('zd').value=Number(d.zd).toFixed(3);}
-function show(d){document.getElementById('link').textContent=d.link?'OK':'MẤT';document.getElementById('link').className=d.link?'ok':'bad';document.getElementById('telemetry').textContent=d.telemetry?'OK':'CHƯA CÓ';document.getElementById('telemetry').className=d.telemetry?'ok':'bad';document.getElementById('armed').textContent=d.armed?'ARMED':'DISARM';document.getElementById('armed').className=d.armed?'bad':'ok';document.getElementById('pidApplied').textContent=d.pidApplied?'ĐÃ ÁP DỤNG':'ĐANG GỬI';document.getElementById('pidApplied').className=d.pidApplied?'ok':'wait';document.getElementById('pidRev').textContent=d.pidRevision+' / '+d.dronePidRevision;document.getElementById('positionApplied').textContent=d.positionApplied?'ĐÃ ÁP DỤNG':'ĐANG GỬI';document.getElementById('positionApplied').className=d.positionApplied?'ok':'wait';document.getElementById('positionRev').textContent=d.positionRevision+' / '+d.dronePositionRevision;document.getElementById('altitudeApplied').textContent=d.altitudeApplied?'ĐÃ ÁP DỤNG':'ĐANG GỬI';document.getElementById('altitudeApplied').className=d.altitudeApplied?'ok':'wait';document.getElementById('altitudeRev').textContent=d.altitudeRevision+' / '+d.droneAltitudeRevision;document.getElementById('realPitch').textContent=Number(d.pitch).toFixed(2)+'°';document.getElementById('realRoll').textContent=Number(d.roll).toFixed(2)+'°';document.getElementById('realYaw').textContent=Number(d.yawRate).toFixed(2)+'°/s';document.getElementById('ip').textContent='Web: http://'+d.ip+'/';}
+function show(d){
+  const link=document.getElementById('link');
+  link.textContent=d.driverFault?'LỖI TX':d.txPaused?'DỪNG PHÁT':d.ackWarning?'TRỄ':d.link?'OK':'MẤT';
+  link.className=d.driverFault||d.txPaused||!d.link?'bad':d.ackWarning?'wait':'ok';
+  document.getElementById('radioRates').textContent=d.rcHz+' / '+d.inputHz+' Hz';
+  document.getElementById('radioGaps').textContent=d.lateSlots+' / '+d.missedSlots;
+  document.getElementById('telemetry').textContent=d.telemetry?'OK':'CHƯA CÓ';document.getElementById('telemetry').className=d.telemetry?'ok':'bad';document.getElementById('armed').textContent=d.armed?'ARMED':'DISARM';document.getElementById('armed').className=d.armed?'bad':'ok';document.getElementById('pidApplied').textContent=d.pidApplied?'ĐÃ ÁP DỤNG':'ĐANG GỬI';document.getElementById('pidApplied').className=d.pidApplied?'ok':'wait';document.getElementById('pidRev').textContent=d.pidRevision+' / '+d.dronePidRevision;document.getElementById('positionApplied').textContent=d.positionApplied?'ĐÃ ÁP DỤNG':'ĐANG GỬI';document.getElementById('positionApplied').className=d.positionApplied?'ok':'wait';document.getElementById('positionRev').textContent=d.positionRevision+' / '+d.dronePositionRevision;document.getElementById('altitudeApplied').textContent=d.altitudeApplied?'ĐÃ ÁP DỤNG':'ĐANG GỬI';document.getElementById('altitudeApplied').className=d.altitudeApplied?'ok':'wait';document.getElementById('altitudeRev').textContent=d.altitudeRevision+' / '+d.droneAltitudeRevision;document.getElementById('realPitch').textContent=Number(d.pitch).toFixed(2)+'°';document.getElementById('realRoll').textContent=Number(d.roll).toFixed(2)+'°';document.getElementById('realYaw').textContent=Number(d.yawRate).toFixed(2)+'°/s';document.getElementById('ip').textContent='Web: http://'+d.ip+'/';}
 async function status(){try{const r=await fetch('/status',{cache:'no-store'});const d=await r.json();if(!initialized){fill(d);initialized=true;}show(d);}catch(e){}}
 function body(){const b=new URLSearchParams();ids.forEach(id=>b.set(id,document.getElementById(id).value));return b;}
 async function sendValue(path){const m=document.getElementById('msg');m.textContent='Đang gửi...';try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body()});const d=await r.json();if(!r.ok){m.textContent='Phải ARM OFF và DISARM trước';m.className='msg bad';return;}fill(d);show(d);m.textContent=path==='/save'?'Đã lưu flash và gửi sang drone':'Đã áp dụng, đang chờ STM32 xác nhận';m.className='msg ok';}catch(e){m.textContent='Lỗi kết nối web';m.className='msg bad';}}
 async function sendDefault(){const m=document.getElementById('msg');try{const r=await fetch('/default',{method:'POST'});const d=await r.json();if(!r.ok){m.textContent='Phải ARM OFF và DISARM trước';m.className='msg bad';return;}fill(d);show(d);m.textContent='Đã khôi phục PID + Position + Altitude mặc định trong RAM';m.className='msg ok';}catch(e){}}
-setInterval(status,250);status();
+setInterval(status,500);status();
 let networkProfile=-1,networkDirty=false,networkBusy=false,networkAllowed=false;
 const pcInput=document.getElementById('pcip');
 pcInput.addEventListener('input',()=>{networkDirty=true;});
@@ -574,14 +602,7 @@ void WebTuning::update()
         serverStarted = true;
         serverConnection = generation;
         serverAddress = address;
-        Serial.println();
-        Serial.println("================================");
-        Serial.print("WiFi SSID: ");
-        Serial.println(WiFi.SSID());
-        Serial.print("Web tuning: http://");
-        Serial.print(WiFi.localIP());
-        Serial.println("/");
-        Serial.println("================================");
+        // Keep the USB stream machine-readable. The TFT shows the web address.
     }
     server.handleClient();
 }

@@ -5,5 +5,6 @@
 namespace Gimbal
 {
     void begin();
-    void update(GimbalState& state);
+    // Elapsed sampling time in microseconds, including waits and preemption.
+    uint32_t update(GimbalState& state);
 }

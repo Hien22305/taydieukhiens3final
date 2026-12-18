@@ -255,22 +255,32 @@ namespace
     // ========================================================
     // CÁC HÀM VẼ GIAO DIỆN CHÍNH CŨ GIỮ NGUYÊN
     // ========================================================
-    void drawLinkIndicator(bool linkActive, bool statsValid, uint8_t ackPercent,
-                           uint32_t retriesLastSecond, uint8_t powerLevel)
+    void drawLinkIndicator(const RadioState& radio, bool paused)
     {
+        const bool linkActive=radio.linkActive, warning=radio.ackWarning;
+        const bool statsValid=radio.linkStatsValid;
+        const uint8_t ackPercent=radio.ackSuccessPercent, powerLevel=radio.radioPowerLevel;
+        const uint32_t retriesLastSecond=radio.retriesLastSecond;
         tft.fillRect(88, 1, 120, 10, ST77XX_BLACK); // Header rows: LINK, SAT, HOME.
-        tft.setTextColor(linkActive ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
+        tft.setTextColor(!linkActive || paused || radio.driverFault ? ST77XX_RED :
+                         warning ? ST77XX_YELLOW : ST77XX_GREEN, ST77XX_BLACK);
         static const char* const powerNames[] = {"MI", "LO", "HI", "MA"};
         const char* powerName = powerLevel < 4 ? powerNames[powerLevel] : "--";
         char text[32];
-        if (linkActive && statsValid)
+        if (radio.driverFault)
+            snprintf(text, sizeof(text), "TX ERROR %s", powerName);
+        else if (paused)
+            snprintf(text, sizeof(text), "TX PAUSED %s", powerName);
+        else if (warning)
+            snprintf(text, sizeof(text), "ACK LATE %s", powerName);
+        else if (linkActive && statsValid)
             snprintf(text, sizeof(text), "A%u%% R%lu %s", unsigned(ackPercent),
                      static_cast<unsigned long>(retriesLastSecond), powerName);
         else if (!linkActive && statsValid)
-            snprintf(text, sizeof(text), "LOST R%lu %s",
+            snprintf(text, sizeof(text), "ACK LOST R%lu %s",
                      static_cast<unsigned long>(retriesLastSecond), powerName);
         else
-            snprintf(text, sizeof(text), "%s R-- %s", linkActive ? "A--" : "LOST", powerName);
+            snprintf(text, sizeof(text), "%s R-- %s", linkActive ? "A--" : "ACK LOST", powerName);
         drawCenteredText(text, 88, 2, 120, 1);
     }
 
@@ -295,14 +305,18 @@ namespace
         tft.print(batteryText);
     }
 
-    void drawArmStatus(bool armEnabled)
+    void drawArmStatus(bool armEnabled, bool fresh, bool armed, bool imuValid)
     {
         constexpr int16_t ARM_X = 109;
         constexpr int16_t ARM_W = 88;
         tft.fillRect(ARM_X, STATUS_Y + 1, ARM_W, STATUS_H - 2, ST77XX_BLACK);
-        const char* text = armEnabled ? "ARM ON" : "LOCKED";
-        tft.setTextColor(armEnabled ? ST77XX_RED : ST77XX_GREEN, ST77XX_BLACK);
-        drawCenteredText(text, ARM_X, STATUS_Y + 7, ARM_W, 2);
+        tft.setTextColor(fresh && !imuValid ? ST77XX_RED : ST77XX_WHITE, ST77XX_BLACK);
+        drawCenteredText(fresh && !imuValid ? (armEnabled ? "SW ON  IMU!" : "SW OFF  IMU!")
+                                            : (armEnabled ? "SW ON" : "SW OFF"),
+                         ARM_X, STATUS_Y + 3, ARM_W, 1);
+        tft.setTextColor(!fresh ? ST77XX_YELLOW : armed || armEnabled ? ST77XX_RED : ST77XX_GREEN,
+                         ST77XX_BLACK);
+        drawCenteredText(!fresh ? "FC ?" : armed ? "FC ARM" : "DISARM", ARM_X, STATUS_Y + 13, ARM_W, 2);
     }
 
     void drawModeStatus(FlightMode mode,bool active=true)
@@ -419,16 +433,35 @@ namespace
     };
     char lastCardText[7][24] = {};
 
-    void drawFlightValue(uint8_t index, const char* value)
+    void drawFlightValue(uint8_t index, const char* value, uint16_t color=0)
     {
         if (strcmp(lastCardText[index], value) == 0) return;
         snprintf(lastCardText[index], sizeof(lastCardText[index]), "%s", value);
         const FlightCard& c = flightCards[index];
         tft.fillRect(c.x + 2, c.y + 17, c.w - 4, 26, ST77XX_BLACK);
-        tft.setTextColor(c.color, ST77XX_BLACK);
+        tft.setTextColor(color ? color : c.color, ST77XX_BLACK);
         uint8_t size = index < 3 ? 3 : 2;
         while (size > 1 && strlen(value) * 6 * size > static_cast<unsigned>(c.w - 8)) --size;
         drawCenteredText(value, c.x, c.y + 18, c.w, size);
+    }
+
+    // Only a fresh FC report can assert INVALID. Never show an expired
+    // measurement as live or resurrect a value after an invalid report.
+    void drawEstimate(uint8_t index, bool seen, bool fresh, bool valid,
+                      bool canShowOld, float value)
+    {
+        if (!seen || (!fresh && (!valid || !canShowOld))) {
+            drawFlightValue(index,"NO DATA",ST77XX_YELLOW);
+            return;
+        }
+        if (!valid) {
+            drawFlightValue(index,"INVALID",ST77XX_RED);
+            return;
+        }
+        char text[24];
+        const char* format=index==0 ? "%s%.0f" : index==1 ? "%s%+.1f" : "%s%.1f";
+        snprintf(text,sizeof(text),format,fresh ? "" : "OLD ",value);
+        drawFlightValue(index,text,fresh ? 0 : ST77XX_YELLOW);
     }
 
     void drawStaticLayout()
@@ -488,7 +521,12 @@ void DisplayUI::update(ControllerState& state)
 {
     static uint32_t lastUpdateTime = 0;
     static bool wasTouched = false;
-    static RadioState lastRadio;
+    static uint32_t lastSlowUpdate=0;
+    static bool previousActive=false, previousWarning=false, previousStats=false, previousPowerValid=false;
+    static bool previousPaused=false, previousFault=false;
+    static uint32_t previousRetries=0;
+    static uint8_t previousPercent=0, previousLevel=0;
+    static int32_t previousVoltage=0, previousCurrent=0;
     static ControllerInputState lastInputs;
     int16_t tx = 0, ty = 0;
     const bool touched = getTouchScreenPosition(tx, ty);
@@ -539,24 +577,37 @@ void DisplayUI::update(ControllerState& state)
         return;
     }
     const bool redraw = forceRedrawMain;
-    if (!redraw && now - lastUpdateTime < DISPLAY_UPDATE_INTERVAL_MS) return;
+    const bool paused=state.radio.txPaused(now);
+    const bool ackChanged=paused!=previousPaused || state.radio.driverFault!=previousFault ||
+                          state.radio.linkActive!=previousActive ||
+                          state.radio.ackWarning!=previousWarning;
+    if (!redraw && !ackChanged && now - lastUpdateTime < DISPLAY_UPDATE_INTERVAL_MS) return;
     lastUpdateTime = now;
     if (redraw) { drawStaticLayout(); forceRedrawMain = false; }
     const RadioState& r = state.radio;
-    if (redraw || r.telemetryValid != lastRadio.telemetryValid ||
-        r.droneBatteryMillivolts != lastRadio.droneBatteryMillivolts ||
-        r.droneCurrentMilliamps != lastRadio.droneCurrentMilliamps)
+    const bool slow=redraw || now-lastSlowUpdate>=500;
+    if (slow) lastSlowUpdate=now;
+    if (redraw || r.telemetryValid != previousPowerValid ||
+        (slow && (r.droneBatteryMillivolts != previousVoltage ||
+                  r.droneCurrentMilliamps != previousCurrent))) {
         drawDronePower(r.telemetryValid, r.droneBatteryMillivolts / 1000.0f, r.droneCurrentMilliamps / 1000.0f);
-    if (redraw || r.linkActive != lastRadio.linkActive ||
-        r.ackSuccessPercent != lastRadio.ackSuccessPercent ||
-        r.linkStatsValid != lastRadio.linkStatsValid ||
-        r.retriesLastSecond != lastRadio.retriesLastSecond ||
-        r.radioPowerLevel != lastRadio.radioPowerLevel ||
-        r.telemetryValid != lastRadio.telemetryValid || r.tuneTelemetryValid != lastRadio.tuneTelemetryValid)
+        previousPowerValid=r.telemetryValid;
+        previousVoltage=r.droneBatteryMillivolts;
+        previousCurrent=r.droneCurrentMilliamps;
+    }
+    if (redraw || ackChanged || r.ackSuccessPercent!=previousPercent ||
+        r.linkStatsValid!=previousStats || r.retriesLastSecond!=previousRetries ||
+        r.radioPowerLevel!=previousLevel)
     {
-        drawLinkIndicator(r.linkActive, r.linkStatsValid, r.ackSuccessPercent,
-                          r.retriesLastSecond, r.radioPowerLevel);
-
+        drawLinkIndicator(r,paused);
+        previousPaused=paused;
+        previousFault=r.driverFault;
+        previousActive=r.linkActive;
+        previousWarning=r.ackWarning;
+        previousPercent=r.ackSuccessPercent;
+        previousStats=r.linkStatsValid;
+        previousRetries=r.retriesLastSecond;
+        previousLevel=r.radioPowerLevel;
     }
     // SAT/FIX belongs to the frequent UIT4 status snapshot. Native GPS
     // position/time/accuracy packets retain their own TTL for UDP consumers.
@@ -574,7 +625,7 @@ void DisplayUI::update(ControllerState& state)
     if (redraw || displayGpsFlags != previousGpsFlags ||
     displayGpsFresh != previousGpsFresh ||
     displayGpsStale != previousGpsStale ||
-    displayGpsUsed != previousGpsUsed || displayGpsView != previousGpsView)
+    (slow && (displayGpsUsed != previousGpsUsed || displayGpsView != previousGpsView)))
     {
         previousGpsFlags=displayGpsFlags; previousGpsFresh=displayGpsFresh;
         previousGpsStale=displayGpsStale;
@@ -633,8 +684,14 @@ void DisplayUI::update(ControllerState& state)
     if (redraw || state.inputs.batteryPercent != lastInputs.batteryPercent ||
         lroundf(state.inputs.batteryVoltage * 100) != lroundf(lastInputs.batteryVoltage * 100))
         drawBatteryStatus(state.inputs.batteryPercent, state.inputs.batteryVoltage);
-    // These two labels retain their original meaning: pilot switch selections.
-    if (redraw || state.inputs.armEnabled != lastInputs.armEnabled) drawArmStatus(state.inputs.armEnabled);
+    // The physical switch alone does not confirm the aircraft is armed.
+    const bool fcFresh=TelemetryStatus::imuFresh(r,now);
+    const bool imuValid=(r.imuTelemetry.statusFlags&RcProtocol::STATE_IMU_VALID)!=0;
+    static uint8_t previousFc=0;
+    const uint8_t fc=fcFresh ? (1U | (r.droneArmed?2U:0U) | (imuValid?4U:0U)) : 0U;
+    if (redraw || fc!=previousFc || state.inputs.armEnabled!=lastInputs.armEnabled)
+        drawArmStatus(state.inputs.armEnabled,fcFresh,r.droneArmed,imuValid);
+    previousFc=fc;
     const bool posActive=TelemetryStatus::imuFresh(r,now)&&(r.imuTelemetry.statusFlags&RcProtocol::STATE_POS_HOLD);
     static bool lastPosActive=false;
     if (redraw || state.inputs.flightMode != lastInputs.flightMode || posActive!=lastPosActive)
@@ -642,24 +699,26 @@ void DisplayUI::update(ControllerState& state)
     lastPosActive=posActive;
 
     char text[24];
-    if (TelemetryStatus::uiFresh(r,now) && isfinite(r.droneAltitudeEstimateCm)) snprintf(text, sizeof(text), "%.0f", r.droneAltitudeEstimateCm);
-    else snprintf(text, sizeof(text), "--");
-    drawFlightValue(0, text);
-    if (TelemetryStatus::uiFresh(r,now) && isfinite(r.droneVerticalVelocityCms)) snprintf(text, sizeof(text), "%+.1f", r.droneVerticalVelocityCms);
-    else snprintf(text, sizeof(text), "--");
-    drawFlightValue(1, text);
-    static bool useGpsSpeed=false, speedSelectionInitialized=false;
-    const float speed=TelemetryStatus::horizontalSpeedCms(r,now,useGpsSpeed,speedSelectionInitialized);
-    if (isfinite(speed)) snprintf(text,sizeof(text),"%.1f",speed);
-    else snprintf(text,sizeof(text),"--");
-    drawFlightValue(2,text);
+    const bool uiFresh=TelemetryStatus::uiFresh(r,now);
+    const bool recentUi=uint32_t(now-r.lastTelemetryTimeMs)<1000U;
+    drawEstimate(0,r.uiReceived!=0,uiFresh,isfinite(r.droneAltitudeEstimateCm),
+                 recentUi,r.droneAltitudeEstimateCm);
+    drawEstimate(1,r.uiReceived!=0,uiFresh,isfinite(r.droneVerticalVelocityCms),
+                 recentUi,r.droneVerticalVelocityCms);
+    const bool motionFresh=TelemetryStatus::motionFresh(r,now);
+    const bool speedValid=(r.motion.flags&RcProtocol::MOTION_SPEED_VALID)!=0;
+    const uint32_t motionAge=now-r.motionReceivedMs;
+    const uint16_t speedFlags=TelemetryStatus::motionFlags(r,now);
+    const bool speedFresh=motionFresh && (!speedValid || (speedFlags&RcProtocol::MOTION_SPEED_VALID));
+    const bool recentSpeed=motionAge<1000U && motionAge+r.motion.speedAgeMs<1600U;
+    drawEstimate(2,r.motionValid,speedFresh,speedValid,recentSpeed,r.motion.speedCms10*.1f);
     // Label only; both sources remain cm/s. Redraw when source changes.
     static uint8_t lastSpeedSource=255;
-    const uint16_t speedFlags=TelemetryStatus::motionFlags(r,now);
     const bool predicted=(speedFlags&RcProtocol::MOTION_PREDICTED)!=0;
     const bool mixed=(speedFlags&(RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_SOURCE_GPS))==
         (RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_SOURCE_GPS);
-    const uint8_t source=speedSelectionInitialized ? (predicted?3:(mixed?4:(useGpsSpeed?2:1))) : 0;
+    const bool useGpsSpeed=(speedFlags&RcProtocol::MOTION_SOURCE_GPS)!=0;
+    const uint8_t source=speedFresh && speedValid ? (predicted?3:(mixed?4:(useGpsSpeed?2:1))) : 0;
     if (redraw || source!=lastSpeedSource) {
         const FlightCard& c=flightCards[2];
         tft.fillRect(c.x+2,c.y+2,c.w-4,14,ST77XX_BLACK);
@@ -694,6 +753,5 @@ void DisplayUI::update(ControllerState& state)
     drawFlightValue(4, text);
     snprintf(text, sizeof(text), "%+.2f", state.command.rollAngleCd / 100.0f);
     drawFlightValue(5, text);
-    lastRadio = r;
     lastInputs = state.inputs;
 }

@@ -176,8 +176,9 @@ void Gimbal::begin()
     pinMode(Pins::GIMBAL2_Y, INPUT);
 }
 
-void Gimbal::update(GimbalState& state)
+uint32_t Gimbal::update(GimbalState& state)
 {
+    const uint32_t startUs=micros();
     uint32_t sumG1X = 0;
     uint32_t sumG1Y = 0;
     uint32_t sumG2X = 0;
@@ -199,8 +200,10 @@ void Gimbal::update(GimbalState& state)
         sumG2X += state.gimbal2X.raw;
         sumG2Y += state.gimbal2Y.raw;
 
-        delayMicroseconds(AppConfig::ADC_SAMPLE_DELAY_US);
+        if (i+1 < AppConfig::ADC_AVERAGE_SAMPLES)
+            delayMicroseconds(AppConfig::ADC_SAMPLE_DELAY_US);
     }
+    const uint32_t adcUs=micros()-startUs;
 
     state.gimbal1X.average =
         sumG1X / AppConfig::ADC_AVERAGE_SAMPLES;
@@ -225,4 +228,5 @@ void Gimbal::update(GimbalState& state)
 
     state.gimbal2Y.output =
         g2FilterY.update(state.gimbal2Y.average);
+    return adcUs;
 }

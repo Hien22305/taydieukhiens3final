@@ -17,9 +17,19 @@ namespace
 
     RcProtocol::RcPacket txPacket {};
 
-    constexpr uint8_t MAX_RETRY_COUNT = 5;
+    // One retransmission leaves room for a 32-byte ACK and a 1 ms status poll.
+    constexpr uint8_t MAX_RETRY_COUNT = 1;
+    // Includes margin above two 32-byte transmissions + 2 x 1.5 ms ARD.
+    // Expire before the next slot even when SPI setup took part of this tick.
+    constexpr uint32_t TX_WATCHDOG_US = 4500;
+    static_assert(TX_WATCHDOG_US < AppConfig::RADIO_SEND_INTERVAL_MS * 1000U,
+                  "Leave time to recover a stuck transaction before the next slot");
+    struct PendingTx {
+        bool active=false, resetRequest=false, lastWasConfig=false;
+        uint32_t startedUs=0;
+    } tx;
     constexpr uint32_t QUALITY_WINDOW_MS = 1000;
-    constexpr uint32_t LINK_LOST_TIMEOUT_MS = 300;
+    constexpr uint32_t LINK_LOST_TIMEOUT_MS = 150; // ACK indicator only. FC uses fresh RC.
     constexpr uint32_t PID_RESEND_INTERVAL_MS = 200;
     constexpr uint32_t PID_REFRESH_INTERVAL_MS = 2000;
 
@@ -29,7 +39,6 @@ namespace
     uint32_t lastQualityUpdateMs = 0;
     uint32_t retryDisplayWindowMs = 0, retryDisplaySum = 0;
     uint32_t ackDisplayAttempts = 0, ackDisplaySuccesses = 0;
-    uint32_t lastSuccessfulAckMs = 0;
     uint32_t lastPidSendMs = 0;
     uint32_t lastAltitudeSendMs=0;
     uint32_t lastPositionSendMs = 0;
@@ -44,17 +53,17 @@ namespace
     // grows: 0xA500 | PA index (0..3) | one-shot disarm reset request (bit 2).
     constexpr uint16_t POWER_CONTROL_MAGIC = 0xA500U;
     constexpr uint16_t POWER_RESET_FLAG = 0x0004U;
+    // Bench test: keep adaptive level tracking, force every hardware setting to MIN.
     constexpr uint8_t POWER_LEVELS[] = {
-        RF24_PA_MIN, RF24_PA_LOW, RF24_PA_HIGH, RF24_PA_MAX
+        RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN
     };
     constexpr uint32_t POWER_WINDOW_MS = 200;
     constexpr uint8_t POWER_MIN_QUALITY = 70;
-    constexpr uint32_t POWER_ACK_GAP_MS = 60;
+    constexpr uint32_t ACK_WARNING_MS = 100;
     constexpr uint32_t POWER_ARM_FRESH_MS = 300;
     constexpr uint32_t POWER_DISARM_CONFIRM_MS = 200;
     uint8_t powerLevel = 0, powerConsecutiveFailures = 0;
     uint32_t powerWindowMs = 0, powerAttempts = 0, powerSuccesses = 0, powerRetries = 0;
-    uint32_t powerLastAckMs = 0;
     bool powerResetPending = false, powerResetNeeded = true;
     bool powerHaveArmStatus = false, powerDroneArmed = false;
     uint32_t powerArmFcMs = 0, powerArmReceivedMs = 0;
@@ -123,14 +132,12 @@ namespace
         if (success)
         {
             ++powerSuccesses;
-            powerLastAckMs = now;
             powerConsecutiveFailures = 0;
         }
         else if (powerConsecutiveFailures < 255) ++powerConsecutiveFailures;
 
-        // Keep an independent ACK timer: the TFT quality estimator clears
-        // its own timestamp after 300 ms and must not erase recovery history.
-        if (powerConsecutiveFailures >= 2 || uint32_t(now - powerLastAckMs) >= POWER_ACK_GAP_MS)
+        // Only completed RF exchanges are evidence for the PA controller.
+        if (powerConsecutiveFailures >= 2)
         {
             raisePowerLevel(3, now);
             powerDisarmConfirming = false;
@@ -234,14 +241,13 @@ namespace
 
     void updateLinkQuality(uint32_t now, RadioState& state)
     {
-        if (lastSuccessfulAckMs == 0 || now - lastSuccessfulAckMs > LINK_LOST_TIMEOUT_MS)
+        if (!state.linkActive || now - state.lastAckMs >= LINK_LOST_TIMEOUT_MS)
         {
             state.linkActive = false;
             state.linkQualityPercent = 0;
             state.signalBars = 0;
             filteredQuality = 0.0f;
             qualityFilterInitialized = false;
-            lastSuccessfulAckMs = 0;
             resetQualityWindow(now);
             return;
         }
@@ -442,6 +448,13 @@ namespace
     {
         using namespace RcProtocol;
         if (p.magic!=UI_TELEMETRY_MAGIC) return false;
+        if(state.uiReceived){
+            const uint32_t gap=now-state.lastTelemetryTimeMs;
+            state.uiMaxGapMs=max(state.uiMaxGapMs,gap);
+        }
+        ++state.uiReceived;
+        if(!(p.flags&UI_ALT_VALID)) ++state.uiInvalidAlt;
+        state.uiFcMs=p.fcMs;
         state.droneBatteryMillivolts=p.batteryMillivolts;
         state.droneCurrentMilliamps=p.currentMilliamps;
         state.uiSensorFlags=p.flags;
@@ -790,7 +803,7 @@ namespace
     bool sendAltitudeConfig(const AltitudeTuningState& t){
         RcProtocol::AltitudeConfigPacket p{RcProtocol::ALT_CONFIG_MAGIC,t.revision,
             t.kpPos,t.kpVel,t.kiVel,t.kdVel,t.piScale,t.dScale};
-        return radio.write(&p,sizeof(p));
+        return radio.startWrite(&p,sizeof(p),false);
     }
     bool sendPidConfig(const ImuTuningState& tuning)
     {
@@ -811,7 +824,7 @@ namespace
         packet.yawRateKp = toScaled(tuning.yawRateKp, RcProtocol::RATE_KP_SCALE, 0.0f, 10.0f);
         packet.yawRateKi = toScaled(tuning.yawRateKi, RcProtocol::RATE_KI_SCALE, 0.0f, 100.0f);
 
-        return radio.write(&packet, sizeof(packet));
+        return radio.startWrite(&packet, sizeof(packet),false);
     }
 
     bool sendPositionConfig(const PositionTuningState& tuning)
@@ -825,7 +838,7 @@ namespace
         p.Ki_Vel_XY = tuning.Ki_Vel_XY;
         p.Kd_Vel_XY = tuning.Kd_Vel_XY;
         p.K_BRAKE_XY = tuning.K_BRAKE_XY;
-        return radio.write(&p, sizeof(p));
+        return radio.startWrite(&p, sizeof(p),false);
     }
 
     bool sendRcPacket(
@@ -855,8 +868,10 @@ namespace
 
         txPacket.reserved = POWER_CONTROL_MAGIC | powerLevel |
             ((powerResetPending && !inputs.armEnabled) ? POWER_RESET_FLAG : 0U);
-        txPacket.sequence = state.txSequence++;
-        return radio.write(&txPacket, sizeof(txPacket));
+        txPacket.sequence = state.txSequence;
+        if (!radio.startWrite(&txPacket, sizeof(txPacket),false)) return false;
+        ++state.txSequence;
+        return true;
     }
 }
 
@@ -900,7 +915,8 @@ bool RadioLink::begin(RadioState& state)
     powerLevel = powerConsecutiveFailures = 0;
     retryDisplayWindowMs = now;
     retryDisplaySum = 0;
-    powerLastAckMs = now;
+    tx = PendingTx{};
+    radio.clearStatusFlags();
     ackDisplayAttempts = ackDisplaySuccesses = 0;
     powerResetPending = false;
     powerResetNeeded = true;
@@ -908,7 +924,6 @@ bool RadioLink::begin(RadioState& state)
     powerArmOffTracked = powerDisarmConfirming = false;
     powerArmFcMs = powerArmReceivedMs = powerArmSerial = powerCheckedArmSerial = 0;
     resetPowerWindow(now);
-    lastSuccessfulAckMs = 0;
     lastPidSendMs = 0;
     lastPositionSendMs = 0;
     lastAltitudeSendMs = 0;
@@ -918,7 +933,7 @@ bool RadioLink::begin(RadioState& state)
     return true;
 }
 
-void RadioLink::update(
+static void launchPacket(
     const ControlCommand& command,
     const ImuTuningState& imuTuning,
     const PositionTuningState& positionTuning,
@@ -927,21 +942,13 @@ void RadioLink::update(
     RadioState& state
 )
 {
-    if (!state.initialized) return;
-
-    uint32_t now = millis();
-    if (now - state.lastSendTimeMs < AppConfig::RADIO_SEND_INTERVAL_MS) return;
-    if (uint32_t(now - powerLastAckMs) >= POWER_ACK_GAP_MS)
-    {
-        raisePowerLevel(3, now);
-        powerDisarmConfirming = false;
-    }
-    state.lastSendTimeMs = now;
-
+    const uint32_t now = millis();
     preparePowerControl(inputs);
-    bool resetRequestSent = false;
+    tx.resetRequest = false;
+    bool started=false, isRc=false;
 
-    const bool disarmedForConfig = !inputs.armEnabled && !state.droneArmed && !powerResetPending;
+    const bool disarmedForConfig = !inputs.armEnabled && !state.droneArmed &&
+        !powerResetPending && !tx.lastWasConfig && state.rcStarts;
     const bool pidNeedsSend=!state.pidAckValid||state.pidAppliedRevision!=imuTuning.pidRevision;
     const bool pidRetryDue = now - lastPidSendMs >= PID_RESEND_INTERVAL_MS;
 
@@ -955,47 +962,61 @@ void RadioLink::update(
     const bool pidRefreshDue=now-lastPidSendMs>=PID_REFRESH_INTERVAL_MS;
     if (disarmedForConfig && ((pidNeedsSend&&pidRetryDue)||(!pidNeedsSend&&pidRefreshDue)))
     {
-        state.lastSendOk = sendPidConfig(imuTuning);
+        started = sendPidConfig(imuTuning);
         lastPidSendMs = now;
     }
     else if (disarmedForConfig &&
              ((positionNeedsSend && positionRetryDue) || positionRefreshDue))
     {
-        state.lastSendOk = sendPositionConfig(positionTuning);
+        started = sendPositionConfig(positionTuning);
         lastPositionSendMs = now;
     }
     else if(disarmedForConfig&&uint32_t(now-lastAltitudeSendMs)>=
         ((!state.altitudeAckValid||state.altitudeAppliedRevision!=altitudeTuning.revision)?200U:2000U))
     {
-        state.lastSendOk=sendAltitudeConfig(altitudeTuning);
+        started=sendAltitudeConfig(altitudeTuning);
         lastAltitudeSendMs=now;
     }
     else
     {
-        resetRequestSent = powerResetPending && !inputs.armEnabled;
-        state.lastSendOk = sendRcPacket(command, imuTuning, inputs, state);
+        isRc=true;
+        tx.resetRequest = powerResetPending && !inputs.armEnabled;
+        started = sendRcPacket(command, imuTuning, inputs, state);
     }
+    if(!started){
+        state.driverFault=true;
+        ++state.driverErrors;
+        radio.flush_tx();
+        radio.clearStatusFlags();
+        return;
+    }
+    const uint32_t us=micros();
+    if(state.rcStarts || state.configStarts)
+        state.txMaxGapUs=max(state.txMaxGapUs,uint32_t(us-tx.startedUs));
+    tx.startedUs=us;
+    tx.lastWasConfig=!isRc;
+    tx.active=true;
+    state.lastSendTimeMs=now;
+    if(isRc) ++state.rcStarts;
+    else ++state.configStarts;
+}
 
-    // A previous ACK can still be pending if the latest TX failed. Drain
-    // the three-deep RX FIFO and never stamp it with the pre-TX time.
-    for(uint8_t n=0;n<3&&radio.available();++n)
-        readTelemetry(millis(),state,positionTuning,imuTuning,altitudeTuning);
-
-    // readTelemetry stamps receipt AFTER blocking TX. Every subsequent age
-    // check must use a time at least as recent as those receipt timestamps.
-    // Reusing the pre-TX time underflows unsigned ages and expires fresh UI,
-    // IMU, ALT and other telemetry immediately.
-    now = millis();
-
-    state.lastArc = constrain(radio.getARC(), static_cast<uint8_t>(0), MAX_RETRY_COUNT);
-    updateLinkDisplayStatistics(millis(), state.lastSendOk, state.lastArc, state);
+static void finishPacket(RadioState& state,const ControllerInputState& inputs,
+                         bool success,uint32_t now)
+{
+    state.lastSendOk=success;
+    state.driverFault=false;
+    state.lastArc = min(radio.getARC(), MAX_RETRY_COUNT);
+    state.retryTotal+=state.lastArc;
+    updateLinkDisplayStatistics(now, success, state.lastArc, state);
     windowPacketCount++;
 
     if (state.lastSendOk)
     {
         state.txOkCount++;
         windowSuccessCount++;
-        lastSuccessfulAckMs = now;
+        state.linkActive = true;
+        state.lastAckMs = now;
     }
     else
     {
@@ -1004,10 +1025,54 @@ void RadioLink::update(
     }
 
     windowRetrySum += state.lastArc;
-    if (resetRequestSent && state.lastSendOk) powerResetPending = false;
-    updateAdaptivePower(millis(), inputs, state.lastSendOk, state.lastArc);
+    if (tx.resetRequest && success) powerResetPending = false;
+    updateAdaptivePower(now, inputs, success, state.lastArc);
     state.radioPowerLevel = powerLevel;
+}
+
+void RadioLink::update(const ControlCommand& command, const ImuTuningState& imuTuning,
+    const PositionTuningState& positionTuning, const AltitudeTuningState& altitudeTuning,
+    const ControllerInputState& inputs, RadioState& state, bool launch)
+{
+    if(!state.initialized) return;
+    if(tx.active){
+        const uint8_t status=radio.update();
+        const uint8_t result=status & (RF24_TX_DS | RF24_TX_DF);
+        const uint32_t elapsed=micros()-tx.startedUs;
+        if(result || elapsed>=TX_WATCHDOG_US){
+            tx.active=false;
+            state.txMaxCompletionUs=max(state.txMaxCompletionUs,elapsed);
+            radio.clearStatusFlags();
+            if(result!=RF24_TX_DS) radio.flush_tx();
+            if(result==RF24_TX_DS || result==RF24_TX_DF){
+                // A delayed poll cannot make an old ACK or telemetry fresh.
+                const uint32_t stamp=state.lastSendTimeMs;
+                finishPacket(state,inputs,result==RF24_TX_DS,stamp);
+                const bool hasData=radio.available();
+                if(result==RF24_TX_DS){
+                    if(hasData) ++state.ackWithData;
+                    else ++state.ackEmpty;
+                }
+                for(uint8_t i=0;hasData && i<3 && (i==0 || radio.available());++i){
+                    if(readTelemetry(stamp,state,positionTuning,imuTuning,altitudeTuning))
+                        state.lastPayloadMs=stamp;
+                    else ++state.payloadRejected;
+                }
+            }else{
+                // No terminal flag, or impossible flags (e.g. disconnected SPI).
+                state.driverFault=true;
+                ++state.driverErrors;
+                radio.flush_rx();
+            }
+        }
+    }
+    const uint32_t now=millis();
     updateLinkQuality(now, state);
+    state.ackWarning=state.linkActive && uint32_t(now-state.lastAckMs)>=ACK_WARNING_MS;
+    if(launch){
+        if(tx.active) ++state.missedSlots;
+        else launchPacket(command,imuTuning,positionTuning,altitudeTuning,inputs,state);
+    }
 
     if(state.rawPending&&uint32_t(now-state.rawStartMs)>=RcProtocol::GPS_RAW_TRANSFER_TIMEOUT_MS){
         if(state.rawMask&&state.rawMask!=15)++state.rawIncomplete;
@@ -1025,6 +1090,7 @@ void RadioLink::update(
 
     if (state.telemetryValid && now - state.lastTelemetryTimeMs >= RcProtocol::FAST_TELEMETRY_FRESH_MS)
     {
+        ++state.uiExpired;
         state.telemetryValid = false;
     }
 
