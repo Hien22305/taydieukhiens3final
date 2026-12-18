@@ -268,8 +268,12 @@ namespace
         char text[24];
         if (radio.driverFault) snprintf(text,sizeof(text),"TX ERROR");
         else if (paused) snprintf(text,sizeof(text),"TX PAUSED");
-        else if (!known) snprintf(text,sizeof(text),"RC ?");
-        else snprintf(text,sizeof(text),"RC %u%%",unsigned(pct));
+        else {
+            char up[6]="?",down[6]="?";
+            if(known)snprintf(up,sizeof(up),"%u%%",unsigned(pct));
+            if(radio.linkStatsValid)snprintf(down,sizeof(down),"%u%%",unsigned(radio.downPercent));
+            snprintf(text,sizeof(text),"RC %s DL %s MA",up,down);
+        }
         drawCenteredText(text, 88, 2, 120, 1);
     }
 
@@ -318,16 +322,18 @@ namespace
         drawCenteredText(positionHold ? (active?"POS HOLD":"POS WAIT") : "ALT HOLD", MODE_X, STATUS_Y + 7, MODE_W, 2);
     }
 
-    void drawDronePower(bool valid, float voltage, float current)
+    // TFT only. Preserve the last measurement or fault for short return-path gaps.
+    constexpr uint32_t DISPLAY_HOLD_MS=3000;
+    void drawDronePower(bool valid, bool fresh, float voltage, float current)
     {
         tft.fillRect(0, 1, 86, 31, ST77XX_BLACK);
         char text[20];
         tft.setTextSize(1);
-        tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
+        tft.setTextColor(fresh ? ST77XX_WHITE : ST77XX_YELLOW, ST77XX_BLACK);
         if (valid) snprintf(text, sizeof(text), "D %.2fV", voltage);
         else snprintf(text, sizeof(text), "D -- V");
         tft.setCursor(5, 4); tft.print(text);
-        tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
+        tft.setTextColor(fresh ? ST77XX_CYAN : ST77XX_YELLOW, ST77XX_BLACK);
         if (valid) snprintf(text, sizeof(text), "I %.1fA", current);
         else snprintf(text, sizeof(text), "I -- A");
         tft.setCursor(5, 18); tft.print(text);
@@ -451,17 +457,16 @@ namespace
         drawCenteredText(value, c.x, c.y + 18, c.w, size);
     }
 
-    // Only a fresh FC report can assert INVALID. Never show an expired
-    // measurement as live or resurrect a value after an invalid report.
+    // A stale fault stays yellow. Never restore a number after an invalid report.
     void drawEstimate(uint8_t index, bool seen, bool fresh, bool valid,
                       bool canShowOld, float value)
     {
-        if (!seen || (!fresh && (!valid || !canShowOld))) {
+        if (!seen || (!fresh && !canShowOld)) {
             drawFlightValue(index,"NO DATA",ST77XX_YELLOW);
             return;
         }
         if (!valid) {
-            drawFlightValue(index,"INVALID",ST77XX_RED);
+            drawFlightValue(index,"INVALID",fresh ? ST77XX_RED : ST77XX_YELLOW);
             return;
         }
         char text[24];
@@ -530,7 +535,7 @@ void DisplayUI::update(ControllerState& state)
     static uint32_t lastSlowUpdate=0;
     static bool previousKnown=false, previousStale=false, previousPowerValid=false;
     static bool previousPaused=false, previousFault=false;
-    static uint8_t previousPercent=0;
+    static uint8_t previousPercent=0,previousDown=255;
     static int32_t previousVoltage=0, previousCurrent=0;
     static ControllerInputState lastInputs;
     int16_t tx = 0, ty = 0;
@@ -600,15 +605,20 @@ void DisplayUI::update(ControllerState& state)
     const RadioState& r = state.radio;
     const bool slow=redraw || now-lastSlowUpdate>=500;
     if (slow) lastSlowUpdate=now;
-    if (redraw || r.telemetryValid != previousPowerValid ||
+    const bool uiFresh=TelemetryStatus::uiFresh(r,now);
+    const bool recentUi=r.uiReceived && uint32_t(now-r.lastTelemetryTimeMs)<DISPLAY_HOLD_MS;
+    static bool previousPowerFresh=false;
+    if (redraw || recentUi!=previousPowerValid || uiFresh!=previousPowerFresh ||
         (slow && (r.droneBatteryMillivolts != previousVoltage ||
                   r.droneCurrentMilliamps != previousCurrent))) {
-        drawDronePower(r.telemetryValid, r.droneBatteryMillivolts / 1000.0f, r.droneCurrentMilliamps / 1000.0f);
-        previousPowerValid=r.telemetryValid;
+        drawDronePower(recentUi,uiFresh, r.droneBatteryMillivolts / 1000.0f, r.droneCurrentMilliamps / 1000.0f);
+        previousPowerValid=recentUi;
+        previousPowerFresh=uiFresh;
         previousVoltage=r.droneBatteryMillivolts;
         previousCurrent=r.droneCurrentMilliamps;
     }
-    if (redraw || linkChanged || r.linkQualityPercent!=previousPercent)
+    const uint8_t down=r.linkStatsValid?r.downPercent:255;
+    if (redraw || linkChanged || r.linkQualityPercent!=previousPercent || down!=previousDown)
     {
         drawLinkIndicator(r,paused,now);
         previousPaused=paused;
@@ -616,6 +626,7 @@ void DisplayUI::update(ControllerState& state)
         previousKnown=known;
         previousStale=stale;
         previousPercent=r.linkQualityPercent;
+        previousDown=down;
     }
     // SAT/FIX belongs to the frequent UIT4 status snapshot. Native GPS
     // position/time/accuracy packets retain their own TTL for UDP consumers.
@@ -709,8 +720,6 @@ void DisplayUI::update(ControllerState& state)
     lastPosActive=posActive;
 
     char text[24];
-    const bool uiFresh=TelemetryStatus::uiFresh(r,now);
-    const bool recentUi=uint32_t(now-r.lastTelemetryTimeMs)<1000U;
     drawEstimate(0,r.uiReceived!=0,uiFresh,isfinite(r.droneAltitudeEstimateCm),
                  recentUi,r.droneAltitudeEstimateCm);
     drawEstimate(1,r.uiReceived!=0,uiFresh,isfinite(r.droneVerticalVelocityCms),
@@ -720,7 +729,7 @@ void DisplayUI::update(ControllerState& state)
     const uint32_t motionAge=now-r.motionReceivedMs;
     const uint16_t speedFlags=TelemetryStatus::motionFlags(r,now);
     const bool speedFresh=motionFresh && (!speedValid || (speedFlags&RcProtocol::MOTION_SPEED_VALID));
-    const bool recentSpeed=motionAge<1000U && motionAge+r.motion.speedAgeMs<1600U;
+    const bool recentSpeed=motionAge<DISPLAY_HOLD_MS && (!speedValid || motionAge+r.motion.speedAgeMs<DISPLAY_HOLD_MS);
     drawEstimate(2,r.motionValid,speedFresh,speedValid,recentSpeed,r.motion.speedCms10*.1f);
     // Label only; both sources remain cm/s. Redraw when source changes.
     static uint8_t lastSpeedSource=255;

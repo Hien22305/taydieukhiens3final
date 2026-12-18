@@ -78,12 +78,15 @@ struct RadioState
     // Local diagnostics. None of these fields are part of the RF wire format.
     uint32_t txMaxGapUs=0, txMaxCompletionUs=0, missedSlots=0, lateSlots=0;
     uint32_t driverErrors=0, staleInputSlots=0, rcStarts=0, configStarts=0;
-    uint32_t lastAckMs=0, lastPayloadMs=0, inputMaxGapUs=0;
-    uint32_t ackEmpty=0, ackWithData=0, payloadRejected=0, retryTotal=0;
+    uint32_t lastPayloadMs=0, inputMaxGapUs=0;
+    uint32_t downSlots=0, downReceived=0, downMissed=0, payloadRejected=0;
+    uint32_t downMaxGapMs=0, downHz=0;
+    uint32_t rxSkipped=0,rxOpenMaxUs=0,rxLate=0,rxLateMiss=0,rxShort=0;
+    uint32_t rxHitUs=0,rxMissUs=0,rxCloseUs=0;
     uint32_t uiReceived=0, uiInvalidAlt=0, uiExpired=0, uiMaxGapMs=0, uiFcMs=0;
     uint16_t rcHz=0, inputHz=0;
     uint32_t adcAvgUs=0, adcMaxUs=0, inputOverruns=0;
-    bool ackWarning=false, driverFault=false;
+    bool downWarning=false, driverFault=false;
     bool txPaused(uint32_t now) const {
         return (!rcStarts && !configStarts) || uint32_t(now-lastSendTimeMs)>=40;
     }
@@ -179,10 +182,8 @@ struct RadioState
     bool initialized = false;
     bool lastSendOk = false;
     bool linkActive = false;
-    uint8_t lastArc = 0;
-    uint32_t retriesLastSecond = 0; // Total hardware retries in the last ~1 s window
-    uint8_t ackSuccessPercent = 0; // Successful ACK exchanges / all sends, after retries
-    bool linkStatsValid = false; // First complete ~1 s measurement window is ready
+    uint8_t downPercent=0; // Received frames per scheduled return slot.
+    bool linkStatsValid=false;
     uint8_t radioPowerLevel = 0; // Local transmitter: 0=MI, 1=LO, 2=HI, 3=MA
     uint8_t linkQualityPercent = 0; // FC reception, never inferred from ACKs
     RcProtocol::RcLinkReport rcReport{};

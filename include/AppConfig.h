@@ -9,7 +9,7 @@ namespace AppConfig
     constexpr uint32_t RADIO_SEND_INTERVAL_MS = 5; // 200 Hz RC transmit target
     constexpr uint8_t RADIO_CHANNEL = 76;
 
-    constexpr uint8_t RADIO_ADDRESS[6] = {'D','R','N','0','1','\0'};
+    // Pipe addresses are shared in RcProtocol.h.
 
     constexpr int16_t MAX_VERTICAL_VELOCITY_CMS = 200;
     constexpr int16_t MAX_ROLL_ANGLE_CD = 1500;

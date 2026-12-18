@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -82,11 +83,21 @@ void inputTask(void*)
 
 void radioTask(void*)
 {
+    // Wake only this task after a granted RC frame. The timer never touches SPI.
+    esp_timer_create_args_t args{};
+    args.callback=[](void* owner){xTaskNotifyGive(static_cast<TaskHandle_t>(owner));};
+    args.arg=xTaskGetCurrentTaskHandle();
+    args.name="rc_turn";
+    esp_timer_handle_t turnTimer=nullptr;
+    const bool timerReady=esp_timer_create(&args,&turnTimer)==ESP_OK;
     Pilot p;
     Settings tuning;
     // Start the slot clock only once the input task has produced a full sample.
     xQueuePeek(pilotBox,&p,portMAX_DELAY);
-    constexpr TickType_t interval=AppConfig::RADIO_SEND_INTERVAL_MS;
+    constexpr TickType_t nominal=AppConfig::RADIO_SEND_INTERVAL_MS;
+    static_assert(nominal==5,"250 kbps schedule requires 5 ms average RC slots");
+    TickType_t interval=nominal;
+    bool compensate=false;
     TickType_t last=xTaskGetTickCount()-interval, rateStart=last+interval;
     uint32_t rcBase=0, inputBase=p.samples;
     uint32_t adcBase=p.adcTotalUs;
@@ -94,12 +105,13 @@ void radioTask(void*)
         const TickType_t now=xTaskGetTickCount();
         const TickType_t elapsed=now-last;
         bool launch=false;
-        if (elapsed >= interval) {
-            radio.missedSlots+=elapsed/interval-1;
+        const bool due=elapsed>=interval;
+        if (due) {
+            radio.missedSlots+=(elapsed-interval)/nominal;
             if (elapsed>interval) ++radio.lateSlots;
-            // Correct a single late tick without accumulating drift. Rebase
-            // longer stalls so the next release is never less than 4 ms away.
-            last=(elapsed==interval+1) ? last+interval : now;
+            // Do not shorten the next return slot after a late release.
+            last=now;
+            interval=nominal;
             xQueuePeek(pilotBox,&p,0);
             xQueuePeek(settingsBox,&tuning,0);
             radio.tuneRequested=tuning.tuneRequested;
@@ -107,8 +119,24 @@ void radioTask(void*)
             launch=p.samples && ms-p.sampleMs<40 && ms-p.switchMs<40;
             if (!launch) ++radio.staleInputSlots;
         }
+        const uint32_t configBefore=radio.configStarts;
         RadioLink::update(p.command,tuning.imu,tuning.position,tuning.altitude,
                           p.inputs,radio,launch);
+        // 250 kbps, 32 bytes plus framing: about 1.45 ms from CE to TX_DS.
+        // Allow 7 ms for a two-way slot and 3 ms for the following one-way slot.
+        // Never shorten a slot when the pilot sample was stale or TX failed.
+        if(due){
+            const bool granted=launch && RadioLink::awaitingReturnTurn();
+            if(granted){
+                interval=nominal+2;
+                if(timerReady)esp_timer_start_once(turnTimer,1500);
+            }else if(compensate && launch && !radio.driverFault){
+                interval=nominal-2;
+            }
+            compensate=granted;
+        }
+        // An extra disarmed settings packet needs its own full airtime.
+        if(interval<nominal && radio.configStarts!=configBefore)interval=nominal;
         if (now-rateStart >= 1000) {
             radio.rcHz=(radio.rcStarts-rcBase)*1000U/(now-rateStart);
             radio.inputHz=(p.samples-inputBase)*1000U/(now-rateStart);
@@ -123,11 +151,11 @@ void radioTask(void*)
             rateStart=now;
         }
         // Skip a publication if core 0 is copying. Never wait on core 0.
-        if (elapsed >= interval && xSemaphoreTake(snapshotLock,0)==pdTRUE) {
+        if (due && xSemaphoreTake(snapshotLock,0)==pdTRUE) {
             published=radio;
             xSemaphoreGive(snapshotLock);
         }
-        vTaskDelay(1);
+        ulTaskNotifyTake(pdTRUE,1);
     }
 }
 
@@ -164,13 +192,16 @@ void csvTask(void*)
 {
     static RadioState r;
     static const char header[] =
-        "s3_ms,fc_ui_ms,wifi,rc_hz,input_hz,ack_pct,retries_1s,pa,rc_total,config_total,"
-        "ack_ok_total,max_rt_total,retries_total,ack_empty_total,ack_data_total,decode_reject_total,"
-        "ack_age_ms,ui_total,ui_seq,ui_age_ms,ui_max_gap_ms,ui_flags_hex,alt_valid,alt_cm,"
+        "s3_ms,fc_ui_ms,wifi,rc_hz,input_hz,down_pct,down_hz,pa,rc_total,config_total,"
+        "tx_done_total,tx_fail_total,down_slots_total,down_missed_total,down_received_total,decode_reject_total,"
+        "down_age_ms,ui_total,ui_seq,ui_age_ms,ui_max_gap_ms,ui_flags_hex,alt_valid,alt_cm,"
         "alt_invalid_total,ui_timeout_total,tx_max_gap_us,tx_max_completion_us,late_total,"
         "missed_total,stale_input_total,driver_error_total,"
         "adc_avg_us_1s,adc_max_us,input_max_gap_us,input_overrun_total,tune_requested,tune_fc,"
-        "rc_pct,rc_report_age_ms,fc_rc_received,fc_rc_missing,fc_rc_max_gap_ms,fc_rc_span_ms";
+        "rc_pct,rc_report_age_ms,fc_rc_received,fc_rc_missing,fc_rc_max_gap_ms,fc_rc_span_ms,"
+        "fc_rc_total,fc_rc_gap_max_ms,fc_down_started_total,down_gap_max_ms,"
+        "rx_skip_total,rx_open_max_us,rx_open_ge1900_total,rx_miss_ge1900_total,"
+        "rx_short_miss_total,rx_open_last_hit_us,rx_open_last_miss_us,rx_close_last_miss_us";
     bool needHeader=true, uartHeader=true;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -191,15 +222,15 @@ void csvTask(void*)
         const bool valid=TelemetryStatus::uiFresh(r,now) && isfinite(r.droneAltitudeEstimateCm);
         char altitude[24]={};
         if(valid) snprintf(altitude,sizeof altitude,"%.1f",r.droneAltitudeEstimateCm);
-        char row[512];
+        char row[640];
         const int n=snprintf(row,sizeof row,
             "%u,%u,%u,%u,%u,%d,%u,%u,%u,%u,"
             "%u,%u,%u,%u,%u,%u,%d,%u,%u,%d,%u,%04X,%u,%s,"
-            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u,%u,%u,%u\r\n",
+            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
             now,r.uiFcMs,unsigned(WiFi.status()==WL_CONNECTED),r.rcHz,r.inputHz,
-            r.linkStatsValid?int(r.ackSuccessPercent):-1,r.retriesLastSecond,r.radioPowerLevel,
-            r.rcStarts,r.configStarts,r.txOkCount,r.txFailCount,r.retryTotal,r.ackEmpty,
-            r.ackWithData,r.payloadRejected,r.txOkCount?int(now-r.lastAckMs):-1,
+            r.linkStatsValid?int(r.downPercent):-1,r.downHz,r.radioPowerLevel,
+            r.rcStarts,r.configStarts,r.txOkCount,r.txFailCount,r.downSlots,r.downMissed,
+            r.downReceived,r.payloadRejected,r.downReceived?int(now-r.lastPayloadMs):-1,
             r.uiReceived,r.telemetrySequence,r.uiReceived?int(now-r.lastTelemetryTimeMs):-1,
             r.uiMaxGapMs,r.uiSensorFlags,unsigned(valid),altitude,r.uiInvalidAlt,r.uiExpired,
             r.txMaxGapUs,r.txMaxCompletionUs,r.lateSlots,r.missedSlots,r.staleInputSlots,r.driverErrors,
@@ -209,7 +240,10 @@ void csvTask(void*)
             r.rcKnown(now)?int(r.linkQualityPercent):-1,
             r.rcReport.magic?int(now-r.rcReportMs):-1,
             unsigned(r.rcReport.received),unsigned(r.rcReport.missing),
-            unsigned(r.rcReport.maxGapMs),unsigned(r.rcReport.spanMs));
+            unsigned(r.rcReport.maxGapMs),unsigned(r.rcReport.spanMs),
+            r.rcReport.receivedTotal,r.rcReport.maxGapTotalMs,r.rcReport.downStarts,r.downMaxGapMs,
+            r.rxSkipped,r.rxOpenMaxUs,r.rxLate,r.rxLateMiss,r.rxShort,
+            r.rxHitUs,r.rxMissUs,r.rxCloseUs);
         if(n>0 && size_t(n)<sizeof row) {
             Serial0.write((const uint8_t*)row,n);
             if(usb) Serial.write((const uint8_t*)row,n);

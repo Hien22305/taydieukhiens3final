@@ -6,7 +6,8 @@ namespace RadioLink
 {
     bool begin(RadioState& state);
 
-    // Poll once per tick. Only a new slot with fresh pilot input may launch TX.
+    bool awaitingReturnTurn();
+    // Poll on the tick and after sending a marked RC command. Only a new slot with fresh pilot input may launch TX.
     void update(
         const ControlCommand& command,
         const ImuTuningState& imuTuning,
