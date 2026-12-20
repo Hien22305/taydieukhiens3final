@@ -445,66 +445,15 @@ namespace
         sendStatusJson();
     }
 
-    void sendNetworkJson(int code = 200, const char* error = "")
-    {
-        const int8_t selected = TelemetryUdp::selectedNetwork();
-        const bool online = TelemetryUdp::isConnected();
-        String json;
-        json.reserve(256);
-        json = "{\"ok\":";
-        json += code == 200 ? "true" : "false";
-        json += ",\"error\":\""; json += error; json += "\"";
-        json += ",\"profile\":" + String(selected);
-        json += ",\"ssid\":\"";
-        // Profile names come from the four saved configurations, not a scan.
-        const char* name = selected >= 0 ? TelemetryUdp::networkName(selected) : "";
-        while (*name)
-        {
-            if (*name == '"' || *name == '\\') json += '\\';
-            if (static_cast<uint8_t>(*name) >= 32) json += *name;
-            ++name;
-        }
-        json += "\",\"pcIp\":\"";
-        if (selected >= 0) json += TelemetryUdp::computerAddress(selected);
-        json += "\",\"espIp\":\"" + TelemetryUdp::localAddress() + "\"";
-        json += ",\"port\":8080,\"connected\":";
-        json += online ? "true" : "false";
-        json += ",\"allowed\":";
-        json += online && tuningAllowed() ? "true" : "false";
-        json += "}";
-        server.sendHeader("Cache-Control", "no-store");
-        server.send(code, "application/json", json);
-    }
-
-    void handleSaveComputerIp()
-    {
-        if (!tuningAllowed()) { sendNetworkJson(409, "DISARM_REQUIRED"); return; }
-        const int8_t selected = TelemetryUdp::selectedNetwork();
-        if (selected < 0 || !TelemetryUdp::isConnected()) { sendNetworkJson(409, "NO_NETWORK"); return; }
-        // A stale browser tab must not save an IP into a newly selected profile.
-        if (!server.hasArg("profile") || server.arg("profile") != String(selected))
-        { sendNetworkJson(409, "NETWORK_CHANGED"); return; }
-        if (!server.hasArg("pcip")) { sendNetworkJson(400, "INVALID_PC_IP"); return; }
-        String address = server.arg("pcip");
-        address.trim();
-        const auto result = TelemetryUdp::saveComputerAddress(selected, address.c_str());
-        using Result = TelemetryUdp::ComputerAddressResult;
-        if (result == Result::InvalidAddress) { sendNetworkJson(400, "INVALID_PC_IP"); return; }
-        if (result == Result::StorageError) { sendNetworkJson(500, "SAVE_FAILED"); return; }
-        if (result == Result::InvalidNetwork) { sendNetworkJson(409, "NETWORK_CHANGED"); return; }
-        sendNetworkJson();
-    }
-
     void handleRoot()
     {
         static const char page[] PROGMEM = R"HTML(
 <!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Drone Flight Tuning</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#101216;color:#f4f4f4;font-family:Arial,sans-serif}.wrap{width:100%;max-width:1600px;margin:0 auto;padding:18px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.card{min-width:0;background:#1a1e25;border:1px solid #303744;border-radius:14px;padding:18px;margin:0}.wrap>.card:nth-child(1),.wrap>.card:nth-child(2),.wrap>.card:nth-child(9),.wrap>.card:nth-child(10){grid-column:1/-1}h1{font-size:24px;margin:0 0 8px}h2{font-size:19px;margin:0 0 14px}.muted{color:#aeb7c5;font-size:14px}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}label{display:block;font-size:13px;color:#cbd3df;margin-bottom:5px}input{width:100%;font-size:19px;padding:10px;border-radius:9px;border:1px solid #4b5565;background:#0f1217;color:#fff}button{border:0;border-radius:9px;padding:12px 17px;font-size:15px;font-weight:700;cursor:pointer;margin:5px}.apply{background:#36a3ff;color:#061522}.save{background:#51d88a;color:#071b10}.default{background:#f0b84b;color:#211400}.row{display:flex;justify-content:space-between;gap:12px;margin:8px 0}.value{font-size:23px;font-weight:700}.ok{color:#51d88a}.bad{color:#ff6b6b}.wait{color:#ffd580}.note{line-height:1.5;color:#ffd580}.msg{min-height:24px;margin-top:10px;font-weight:700}@media(max-width:1000px){.wrap{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:650px){.wrap{display:block;padding:10px}.card{margin-bottom:10px}.grid4{grid-template-columns:1fr 1fr}}@media(max-width:430px){.grid2,.grid4{grid-template-columns:1fr}}
+*{box-sizing:border-box}body{margin:0;background:#101216;color:#f4f4f4;font-family:Arial,sans-serif}.wrap{width:100%;max-width:1600px;margin:0 auto;padding:18px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.card{min-width:0;background:#1a1e25;border:1px solid #303744;border-radius:14px;padding:18px;margin:0}.wrap>.card:nth-child(1),.wrap>.card:nth-child(8),.wrap>.card:nth-child(9){grid-column:1/-1}h1{font-size:24px;margin:0 0 8px}h2{font-size:19px;margin:0 0 14px}.muted{color:#aeb7c5;font-size:14px}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}label{display:block;font-size:13px;color:#cbd3df;margin-bottom:5px}input{width:100%;font-size:19px;padding:10px;border-radius:9px;border:1px solid #4b5565;background:#0f1217;color:#fff}button{border:0;border-radius:9px;padding:12px 17px;font-size:15px;font-weight:700;cursor:pointer;margin:5px}.apply{background:#36a3ff;color:#061522}.save{background:#51d88a;color:#071b10}.default{background:#f0b84b;color:#211400}.row{display:flex;justify-content:space-between;gap:12px;margin:8px 0}.value{font-size:23px;font-weight:700}.ok{color:#51d88a}.bad{color:#ff6b6b}.wait{color:#ffd580}.note{line-height:1.5;color:#ffd580}.msg{min-height:24px;margin-top:10px;font-weight:700}@media(max-width:1000px){.wrap{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:650px){.wrap{display:block;padding:10px}.card{margin-bottom:10px}.grid4{grid-template-columns:1fr 1fr}}@media(max-width:430px){.grid2,.grid4{grid-template-columns:1fr}}
 </style></head><body><div class="wrap">
 <div class="card"><h1>Drone Flight Tuning</h1><div class="muted">PID, Position Hold và Altitude Hold chỉ được cập nhật khi ARM switch OFF và drone DISARM.</div></div>
-<div class="card"><h2>Máy tính nhận UDP</h2><div class="muted" id="networkName">Đang đọc mạng...</div><div class="muted" id="networkWeb"></div><div class="row"><span>Đích UDP hiện tại</span><b id="networkTarget">--</b></div><label for="pcip">Địa chỉ IPv4 máy tính</label><input id="pcip" type="text" inputmode="decimal" maxlength="15" placeholder="192.168.1.6" autocomplete="off"><button id="savePcIp" class="save" onclick="saveComputerIp()" disabled>Lưu IP PC</button><div class="msg" id="networkMsg"></div><div class="muted">Lưu riêng cho Wi-Fi đang chọn, áp dụng ngay cho UDP cổng 8080. Chỉ lưu khi DISARM. Địa chỉ web của tay điều khiển giữ nguyên.</div></div>
 <div class="card"><h2>IMU Mount Offset</h2><div class="grid2"><div><label>Roll offset (độ)</label><input id="roll" type="number" min="-15" max="15" step="0.01"></div><div><label>Pitch offset (độ)</label><input id="pitch" type="number" min="-15" max="15" step="0.01"></div></div></div>
 <div class="card"><h2>ROLL</h2><div class="grid4"><div><label>Rate Kp</label><input id="rrkp" type="number" min="0" max="10" step="0.01"></div><div><label>Rate Ki</label><input id="rrki" type="number" min="0" max="100" step="0.1"></div><div><label>Rate Kd</label><input id="rrkd" type="number" min="0" max="0.2" step="0.001"></div><div><label>Angle Kp</label><input id="rakp" type="number" min="0" max="15" step="0.05"></div></div></div>
 <div class="card"><h2>PITCH</h2><div class="grid4"><div><label>Rate Kp</label><input id="prkp" type="number" min="0" max="10" step="0.01"></div><div><label>Rate Ki</label><input id="prki" type="number" min="0" max="100" step="0.1"></div><div><label>Rate Kd</label><input id="prkd" type="number" min="0" max="0.2" step="0.001"></div><div><label>Angle Kp</label><input id="pakp" type="number" min="0" max="15" step="0.05"></div></div></div>
@@ -531,36 +480,6 @@ function body(){const b=new URLSearchParams();ids.forEach(id=>b.set(id,document.
 async function sendValue(path){const m=document.getElementById('msg');m.textContent='Đang gửi...';try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body()});const d=await r.json();if(!r.ok){m.textContent='Phải ARM OFF và DISARM trước';m.className='msg bad';return;}fill(d);show(d);m.textContent=path==='/save'?'Đã lưu flash và gửi sang drone':'Đã áp dụng, đang chờ STM32 xác nhận';m.className='msg ok';}catch(e){m.textContent='Lỗi kết nối web';m.className='msg bad';}}
 async function sendDefault(){const m=document.getElementById('msg');try{const r=await fetch('/default',{method:'POST'});const d=await r.json();if(!r.ok){m.textContent='Phải ARM OFF và DISARM trước';m.className='msg bad';return;}fill(d);show(d);m.textContent='Đã khôi phục PID + Position + Altitude mặc định trong RAM';m.className='msg ok';}catch(e){}}
 setInterval(status,500);status();
-let networkProfile=-1,networkDirty=false,networkBusy=false,networkAllowed=false;
-const pcInput=document.getElementById('pcip');
-pcInput.addEventListener('input',()=>{networkDirty=true;});
-function showNetwork(d,replaceInput=false){
-  const changed=networkProfile!==d.profile;networkProfile=d.profile;networkAllowed=d.allowed;
-  document.getElementById('networkName').textContent='Wi-Fi: '+(d.ssid||'Chưa chọn');
-  document.getElementById('networkWeb').textContent='Web tay điều khiển: http://'+d.espIp+'/';
-  document.getElementById('networkTarget').textContent=(d.pcIp||'--')+':'+d.port;
-  if(changed||replaceInput||!networkDirty){pcInput.value=d.pcIp||'';networkDirty=false;}
-  document.getElementById('savePcIp').disabled=!networkAllowed||networkBusy;
-}
-async function refreshNetwork(){
-  if(networkBusy)return;
-  try{const r=await fetch('/network',{cache:'no-store'});if(r.ok)showNetwork(await r.json());}catch(e){}
-}
-async function saveComputerIp(){
-  if(networkBusy)return;
-  const m=document.getElementById('networkMsg');networkBusy=true;
-  document.getElementById('savePcIp').disabled=true;m.className='msg';m.textContent='Đang lưu IP PC...';
-  try{
-    const b=new URLSearchParams();b.set('profile',String(networkProfile));b.set('pcip',pcInput.value.trim());
-    const r=await fetch('/network/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});
-    const d=await r.json();showNetwork(d,r.ok);
-    if(!r.ok){const errors={DISARM_REQUIRED:'Phải ARM OFF và drone DISARM trước khi lưu.',INVALID_PC_IP:'IP không hợp lệ. Nhập đủ 4 số từ 0 đến 255, ví dụ 192.168.1.6.',SAVE_FAILED:'Không lưu được vào flash. IP cũ vẫn được giữ.',NETWORK_CHANGED:'Mạng đã đổi. Kiểm tra lại IP của mạng đang chọn.',NO_NETWORK:'Wi-Fi chưa kết nối.'};m.className='msg bad';m.textContent=errors[d.error]||'Không lưu được IP PC.';}
-    else{m.className='msg ok';m.textContent='Đã lưu '+d.pcIp+' cho '+d.ssid+'. UDP dùng IP này ngay.';}
-  }catch(e){m.className='msg bad';m.textContent='Mất kết nối web. Kết nối lại để kiểm tra IP đã lưu.';}
-  finally{networkBusy=false;document.getElementById('savePcIp').disabled=!networkAllowed;}
-}
-setInterval(refreshNetwork,1500);refreshNetwork();
-
 </script></body></html>
 )HTML";
         server.sendHeader("Cache-Control", "no-store");
@@ -572,8 +491,6 @@ setInterval(refreshNetwork,1500);refreshNetwork();
         if (routesConfigured) return;
         server.on("/", HTTP_GET, handleRoot);
         server.on("/status", HTTP_GET, [](){ sendStatusJson(); });
-        server.on("/network", HTTP_GET, [](){ sendNetworkJson(); });
-        server.on("/network/save", HTTP_POST, handleSaveComputerIp);
         server.on("/apply", HTTP_POST, handleApply);
         server.on("/save", HTTP_POST, handleSave);
         server.on("/default", HTTP_POST, handleDefault);

@@ -29,7 +29,7 @@ struct Settings {
     ImuTuningState imu;
     PositionTuningState position;
     AltitudeTuningState altitude;
-    bool tuneRequested;
+    bool sdLogRequested;
 };
 
 // Network and display share preferences, WiFi and UI state. Neither real-time
@@ -49,7 +49,7 @@ void IRAM_ATTR onTurnTimer()
 
 void publishSettings()
 {
-    Settings s{ui.imuTuning, ui.positionTuning, ui.altitudeTuning,ui.tuneRequested};
+    Settings s{ui.imuTuning, ui.positionTuning, ui.altitudeTuning,ui.sdLogRequested};
     xQueueOverwrite(settingsBox, &s);
 }
 
@@ -125,7 +125,7 @@ void radioTask(void*)
             interval=nominal;
             xQueuePeek(pilotBox,&p,0);
             xQueuePeek(settingsBox,&tuning,0);
-            radio.tuneRequested=tuning.tuneRequested;
+            radio.sdLogRequested=tuning.sdLogRequested;
             const uint32_t ms=millis();
             launch=p.samples && ms-p.sampleMs<40 && ms-p.switchMs<40;
             if (!launch) ++radio.staleInputSlots;
@@ -196,8 +196,12 @@ void serviceTask(void* arg)
         xSemaphoreTake(snapshotLock,portMAX_DELAY);
         ui.radio=published;
         xSemaphoreGive(snapshotLock);
+        if (ui.inputs.armEnabled || ui.radio.droneArmed ||
+            (ui.radio.sdFresh(millis()) && (ui.radio.sd.state==RcProtocol::SD_LOG_NO_CARD ||
+                                           ui.radio.sd.state==RcProtocol::SD_LOG_ERROR)))
+            ui.sdLogRequested=false;
         if (network) {
-            TelemetryUdp::update(ui.radio);
+            TelemetryUdp::update(DisplayUI::wifiScreen() && TelemetryStatus::groundConfirmed(ui,millis()));
             WebTuning::update();
         } else {
             DisplayUI::update(ui);
@@ -220,7 +224,7 @@ void csvTask(void*)
         "down_age_ms,ui_total,ui_seq,ui_age_ms,ui_max_gap_ms,ui_flags_hex,alt_valid,alt_cm,"
         "alt_invalid_total,ui_timeout_total,tx_max_gap_us,tx_max_completion_us,late_total,"
         "missed_total,stale_input_total,driver_error_total,"
-        "adc_avg_us_1s,adc_max_us,input_max_gap_us,input_overrun_total,tune_requested,tune_fc,"
+        "adc_avg_us_1s,adc_max_us,input_max_gap_us,input_overrun_total,sd_requested,sd_state,"
         "rc_pct,rc_report_age_ms,fc_rc_received,fc_rc_missing,fc_rc_max_gap_ms,fc_rc_span_ms,"
         "fc_rc_total,fc_rc_gap_max_ms,fc_down_started_total,down_gap_max_ms,"
         "rx_skip_total,rx_open_max_us,rx_open_ge1900_total,rx_miss_ge1900_total,"
@@ -258,9 +262,8 @@ void csvTask(void*)
             r.uiReceived,r.telemetrySequence,r.uiReceived?int(now-r.lastTelemetryTimeMs):-1,
             r.uiMaxGapMs,r.uiSensorFlags,unsigned(valid),altitude,r.uiInvalidAlt,r.uiExpired,
             r.txMaxGapUs,r.txMaxCompletionUs,r.lateSlots,r.missedSlots,r.staleInputSlots,r.driverErrors,
-            r.adcAvgUs,r.adcMaxUs,r.inputMaxGapUs,r.inputOverruns,unsigned(r.tuneRequested),
-            TelemetryStatus::uiFresh(r,now) && (r.uiSensorFlags&RcProtocol::UI_MODE_PRESENT)
-                ? int(bool(r.uiSensorFlags&RcProtocol::UI_TUNE_STREAM)) : -1,
+            r.adcAvgUs,r.adcMaxUs,r.inputMaxGapUs,r.inputOverruns,unsigned(r.sdLogRequested),
+            r.sdFresh(now) ? int(r.sd.state) : -1,
             r.rcKnown(now)?int(r.linkQualityPercent):-1,
             r.rcReport.magic?int(now-r.rcReportMs):-1,
             unsigned(r.rcReport.received),unsigned(r.rcReport.missing),

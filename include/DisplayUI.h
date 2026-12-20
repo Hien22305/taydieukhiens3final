@@ -5,5 +5,6 @@
 namespace DisplayUI
 {
     void begin();
+    bool wifiScreen();
     void update(ControllerState& state);
 }

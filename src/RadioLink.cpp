@@ -8,7 +8,6 @@
 #include "AppConfig.h"
 #include "RcProtocol.h"
 #include "RadioLink.h"
-#include "PosWaitDebugTransport.h"
 
 namespace
 {
@@ -19,7 +18,7 @@ namespace
 
     // Only a marked command opens a return window. Never wait for telemetry.
     struct PendingTx {
-        bool active=false, grant=false, listening=false, configDue=false;
+        bool active=false, grant=false, listening=false;
         bool configAllowed=false, received=false;
         uint32_t startedUs=0, rcStartedUs=0, rxOpenUs=0, lastPollUs=0;
     } tx;
@@ -73,127 +72,6 @@ namespace
         state.linkQualityPercent=p.valid ? (100U*p.received+expected/2)/expected : 0;
         state.signalBars=qualityToBars(state.linkQualityPercent);
         return true;
-    }
-
-    void clearTelemetry(RadioState& state)
-    {
-        state.windFastValid=state.windDiagValid=false;
-        state.windPending=RadioState::CompactStage{};
-        state.windFastLocalMs=state.windDiagLocalMs=0;state.windFastId=0;
-        state.posWaitDebugValid=false;state.posWaitDebugLocalMs=state.posWaitDebugIncomplete=0;
-        state.posWaitDebugPending=RadioState::CompactStage{};state.posWaitDebug={};
-        state.altitudeFusionDebugValid=false;state.altitudeFusionCaptureLocalMs=0;
-        state.altitudeFusionSnapshotId=0;
-        state.altitudeFusionPending=RadioState::CompactStage{};
-        state.posFusionFastValid=state.posFusionGpsValid=state.posFusionDiagValid=state.posFusionAppliedValid=false;
-        state.posFusionPending=RadioState::CompactStage{};
-        state.posGpsCoordinatesValid=false;state.posGpsCoordinatesLocalMs=0;
-        state.posGpsCoordinatesPending=RadioState::CompactStage{};
-        state.baroSurveyValid=false;state.baroSurveyLocalMs=0;
-        state.baroSurveyPending=RadioState::CompactStage{};
-        state.altTuneValid=false;
-
-        state.horizontal=RcProtocol::HorizontalTuneTelemetry{};state.horizontalValid=false;
-        state.horizontalCaptureLocalMs=0;state.horizontalSnapshotId=0;state.horizontalPending=RadioState::CompactStage{};
-        state.motionValid=false;state.motionReceivedMs=0;
-        state.pidAckValid=false;state.altitudeAckValid=false;
-        state.pidAppliedRevision=0;
-        state.telemetryValid = false;
-        state.tuneTelemetryValid = false;
-        state.imuTelemetry = RcProtocol::TuneTelemetryPacket{};
-        state.gpsExtendedTelemetry=RcProtocol::GpsExtendedTelemetryPacket{};
-        state.gpsExtendedValid=false;state.gpsExtendedReceivedMs=0;
-        state.gpsTimeTelemetry = RcProtocol::GpsTimeTelemetryPacket{};
-        state.pendingGpsExtendedTelemetry=RcProtocol::GpsExtendedTelemetryPacket{};
-        state.pendingGpsExtendedValid=false;state.pendingGpsExtendedReceivedMs=0;
-        state.pendingGpsTelemetry = RcProtocol::GpsTelemetryPacket{};
-        state.pendingGpsTimeTelemetry = RcProtocol::GpsTimeTelemetryPacket{};
-        state.pendingGpsValid = state.pendingGpsTimeValid = false;
-        state.pendingGpsReceivedMs = state.pendingGpsTimeReceivedMs = 0;
-        state.gpsDataReceivedMs = 0;
-        state.uiSensorFlags = 0;
-        state.droneGyroYawDps = 0.0f;
-        state.gpsTelemetryValid = false;
-        state.gpsTelemetry = RcProtocol::GpsTelemetryPacket{};
-        state.lastGpsTelemetryTimeMs = 0;
-        state.gpsUiFlags = 0;
-        state.gpsSatellitesUsed = state.gpsSatellitesView = state.gpsFixType = 0;
-
-        state.droneRawFlowVelXAt1m = 0;
-        state.droneRawFlowVelYAt1m = 0;
-        state.droneHeightCm = 0.0f;
-        state.droneVelocityRawXCms = 0.0f;
-        state.droneVelocityRawYCms = 0.0f;
-        state.droneImuAccelXCms2 = 0.0f;
-        state.droneImuAccelYCms2 = 0.0f;
-        state.droneVelocityXCms = 0.0f;
-        state.droneVelocityYCms = 0.0f;
-        state.dronePositionXCm = 0.0f;
-        state.dronePositionYCm = 0.0f;
-        state.droneTargetPositionXCm = 0.0f;
-        state.droneTargetPositionYCm = 0.0f;
-        state.dronePositionErrorXCm = 0.0f;
-        state.dronePositionErrorYCm = 0.0f;
-        state.droneTargetVelocityXCms = 0.0f;
-        state.droneTargetVelocityYCms = 0.0f;
-        state.droneVelocityErrorXCms = 0.0f;
-        state.droneVelocityErrorYCms = 0.0f;
-        state.dronePitchCommandDeg = 0.0f;
-        state.droneRollCommandDeg = 0.0f;
-        state.dronePositionPhase = 0;
-        state.dronePositionRequested = false;
-        state.dronePositionActive = false;
-        state.droneFlowFresh = false;
-        state.droneYawPaused = false;
-        state.droneArmed = false;
-        state.dronePidRevision = 0;
-        state.dronePositionRevision = 0;
-        state.telemetrySequence = 0;
-        state.tuneTelemetrySequence = 0;
-        state.droneFlowSequence = 0;
-        state.lastTelemetryTimeMs = 0;
-        state.lastTuneTelemetryTimeMs = 0;
-
-        state.droneBatteryMillivolts = 0;
-        state.droneCurrentMilliamps = 0;
-        state.dronePitchAngleCd = 0;
-        state.droneRollAngleCd = 0;
-        state.droneYawRateDps10 = 0;
-        state.dronePitchDeg = 0.0f;
-        state.droneRollDeg = 0.0f;
-        state.droneYawRateDps = 0.0f;
-        state.droneYawDeg = 0.0f;
-        state.droneRawFlowX = 0;
-        state.droneRawFlowY = 0;
-        state.droneCorrectedFlowX = 0;
-        state.droneCorrectedFlowY = 0;
-        state.droneFlowQuality = 0;
-        state.droneRangeQuality = 0;
-        state.droneFlowDtMs = 0;
-
-        state.droneActualPitchDeg = 0.0f;
-        state.droneActualRollDeg = 0.0f;
-        state.droneGyroPitchDps = 0.0f;
-        state.droneGyroRollDps = 0.0f;
-        state.droneMotor1 = 0;
-        state.droneMotor2 = 0;
-        state.droneMotor3 = 0;
-        state.droneMotor4 = 0;
-        state.droneStatusFlags = 0;
-
-        state.droneLaserFilteredCm = 0.0f;
-        state.droneAltitudeEstimateCm = 0.0f;
-        state.droneTargetAltitudeCm = 0.0f;
-        state.droneVerticalVelocityCms = 0.0f;
-        state.droneTargetVelocitySmoothedCms = 0.0f;
-        state.droneVerticalAccelerationCms2 = 0.0f;
-        state.droneVelocityIntegralUs = 0.0f;
-        state.droneAltitudeCorrectionUs = 0.0f;
-        state.droneBaseThrottleUs = 0.0f;
-        state.droneAltitudeHold = false;
-        state.droneLaserHealthy = false;
-        state.droneFlipFault = false;
-        state.droneAltitudeDegraded = false;
     }
 
     bool decodeUiTelemetry(const RcProtocol::UiTelemetryPacket& p,
@@ -259,34 +137,6 @@ namespace
         state.tuneTelemetryValid=true;
         return true;
     }
-    void commitGpsPair(uint32_t now, RadioState& state) {
-        if (!state.pendingGpsValid || !state.pendingGpsTimeValid) return;
-        if (uint32_t(now-state.pendingGpsReceivedMs)>=RcProtocol::GPS_TELEMETRY_FRESH_MS ||
-            uint32_t(now-state.pendingGpsTimeReceivedMs)>=RcProtocol::GPS_TELEMETRY_FRESH_MS) return;
-        if (state.pendingGpsTelemetry.snapshotId!=state.pendingGpsTimeTelemetry.snapshotId) return;
-        // Native GPS is published atomically: position + time + extension.
-        // NMEA/no-native epochs still require only the original two packets.
-        const bool needsExtended=(state.pendingGpsTelemetry.flags &
-            (RcProtocol::GPS_NED_VELOCITY|RcProtocol::GPS_ACCURACY))!=0;
-        if (uint32_t(now-state.pendingGpsTimeReceivedMs)>=state.pendingGpsTimeTelemetry.validForMs) return;
-        if (needsExtended && (!state.pendingGpsExtendedValid ||
-            state.pendingGpsExtendedTelemetry.snapshotId!=state.pendingGpsTelemetry.snapshotId ||
-            uint32_t(now-state.pendingGpsExtendedReceivedMs)>=RcProtocol::GPS_TELEMETRY_FRESH_MS)) return;
-        state.gpsExtendedValid=needsExtended;
-        if (needsExtended) {
-            state.gpsExtendedTelemetry=state.pendingGpsExtendedTelemetry;
-            state.gpsExtendedReceivedMs=state.pendingGpsExtendedReceivedMs;
-            state.pendingGpsExtendedValid=false;
-        }
-        state.gpsTelemetry=state.pendingGpsTelemetry;
-        state.gpsTimeTelemetry=state.pendingGpsTimeTelemetry;
-        state.gpsDataReceivedMs=state.pendingGpsReceivedMs;
-        // TTL was reduced on the FC when GPT2 was queued. Anchor to its receipt.
-        state.lastGpsTelemetryTimeMs=state.pendingGpsTimeReceivedMs;
-        state.gpsTelemetryValid=true;
-        state.pendingGpsValid=state.pendingGpsTimeValid=false;
-    }
-
     bool acceptPidAck(const RcProtocol::PidConfigAckPacket& p,const ImuTuningState& t,RadioState& state) {
         using namespace RcProtocol;
         if(p.magic!=PID_CONFIG_ACK_MAGIC||p.revision!=t.pidRevision||p.flags||p.reserved)return false;
@@ -317,9 +167,14 @@ namespace
             memcpy(&report,raw,sizeof(report));
             return acceptRcReport(report,now,state);
         }
-        if(magic==PosWaitDebug::MAGIC&&payloadSize==sizeof(PosWaitDebug::Fragment)){
-            PosWaitDebug::Fragment p{};memcpy(&p,raw,sizeof(p));
-            return PosWaitDebugTransport::accept(p,now,state);
+        if(magic==RcProtocol::SD_LOG_STATUS_MAGIC){
+            RcProtocol::SdLogStatusPacket p{};
+            memcpy(&p,raw,sizeof(p));
+            if(p.state>RcProtocol::SD_LOG_ERROR ||
+               (state.sdFresh(now) && int32_t(p.fcMs-state.sd.fcMs)<=0))return false;
+            state.sd=p;
+            state.sdReceivedMs=now;
+            return true;
         }
         if(magic==RcProtocol::ALT_CONFIG_ACK_MAGIC&&payloadSize==sizeof(RcProtocol::AltitudeConfigAckPacket)){
             RcProtocol::AltitudeConfigAckPacket p{};memcpy(&p,raw,sizeof(p));
@@ -333,7 +188,6 @@ namespace
         {
             RcProtocol::PositionConfigAckPacket ack {};
             memcpy(&ack, raw, sizeof(ack));
-            state.posFusionApplied=ack;state.posFusionAppliedValid=true;state.posFusionAppliedLocalMs=now;
             // ACK must match both current revision and all requested values.
             if (ack.revision == tuning.positionRevision &&
                 ack.Kp_Pos_XY == tuning.Kp_Pos_XY &&
@@ -346,78 +200,13 @@ namespace
             return true;
         }
 
-        if(magic==RcProtocol::ALT_FUSION_DEBUG_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)){
-            RcProtocol::CompactTelemetryFragment packet;memcpy(&packet,raw,sizeof(packet));
-            return AltitudeFusionTransport::accept(packet,now,state);
-        }
-        if(magic==RcProtocol::ALT_TUNE_MAGIC&&payloadSize==sizeof(RcProtocol::AltTunePacket)){
-            RcProtocol::AltTunePacket packet;memcpy(&packet,raw,sizeof(packet));
-            if(packet.flags&uint16_t(~15U))return false;
-            state.altTune=packet;state.altTuneValid=true;state.altTuneLocalMs=now;return true;
-        }
         if(magic==RcProtocol::MOTION_TELEMETRY_MAGIC&&payloadSize==sizeof(RcProtocol::MotionTelemetryPacket)) {
             RcProtocol::MotionTelemetryPacket p{};memcpy(&p,raw,sizeof(p));
             return MotionTransport::acceptMotion(p,now,state);
         }
-        if(magic==WindTune::FAST_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)){
-            RcProtocol::CompactTelemetryFragment p{};memcpy(&p,raw,sizeof(p));
-            return MotionTransport::acceptWindFast(p,now,state);
-        }
-        if(magic==WindTune::DIAG_MAGIC&&payloadSize==sizeof(WindTune::Diag)){
-            WindTune::Diag p{};memcpy(&p,raw,sizeof(p));
-            return MotionTransport::acceptWindDiag(p,now,state);
-        }
-        if(magic==RcProtocol::POS_FUSION_FAST_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)){
-            RcProtocol::CompactTelemetryFragment p{};memcpy(&p,raw,sizeof(p));
-            return MotionTransport::acceptPosFusionFast(p,now,state);
-        }
-        if(magic==RcProtocol::POS_GPS_COORDINATES_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)){
-            RcProtocol::CompactTelemetryFragment p{};memcpy(&p,raw,sizeof(p));
-            return MotionTransport::acceptPosGpsCoordinates(p,now,state);
-        }
-        if(magic==RcProtocol::POS_FUSION_GPS_MAGIC&&payloadSize==sizeof(RcProtocol::PosFusionGps)){
-            RcProtocol::PosFusionGps p{};memcpy(&p,raw,sizeof(p));
-            if(uint32_t(p.sourceAge8Ms)*8>=1600||p.fixType>5||(p.accepted&~3U))return false;
-            if(!state.posFusionGpsValid||uint32_t(now-state.posFusionGpsLocalMs)>=1600||
-               int32_t(p.sampleMs-state.posFusionGps.sampleMs)>0){
-                state.posFusionGps=p;state.posFusionGpsValid=true;
-                state.posFusionGpsLocalMs=now-uint32_t(p.sourceAge8Ms)*8;
-            }
-            return true;
-        }
-        if(magic==RcProtocol::POS_FUSION_DIAG_MAGIC&&payloadSize==sizeof(RcProtocol::PosFusionDiag)){
-            RcProtocol::PosFusionDiag p{};memcpy(&p,raw,sizeof(p));
-            if(!state.posFusionDiagValid||int32_t(p.fcMs-state.posFusionDiag.fcMs)>0||
-               uint32_t(now-state.posFusionDiagLocalMs)>=3500){
-                state.posFusionDiag=p;state.posFusionDiagValid=true;state.posFusionDiagLocalMs=now;
-            }
-            return true;
-        }
-        if(magic==RcProtocol::HORIZONTAL_TUNE_MAGIC&&payloadSize==sizeof(RcProtocol::CompactTelemetryFragment)) {
-            RcProtocol::CompactTelemetryFragment p{};memcpy(&p,raw,sizeof(p));
-            return MotionTransport::acceptHorizontal(p,now,state);
-        }
         if(magic==RcProtocol::PID_CONFIG_ACK_MAGIC&&payloadSize==sizeof(RcProtocol::PidConfigAckPacket)) {
             RcProtocol::PidConfigAckPacket p{};memcpy(&p,raw,sizeof(p));
             acceptPidAck(p,imuTuning,state);return true;
-        }
-        if (magic==RcProtocol::GPS_EXTENDED_MAGIC && payloadSize==sizeof(RcProtocol::GpsExtendedTelemetryPacket)) {
-            memcpy(&state.pendingGpsExtendedTelemetry,raw,sizeof(state.pendingGpsExtendedTelemetry));
-            state.pendingGpsExtendedReceivedMs=now;state.pendingGpsExtendedValid=true;
-            commitGpsPair(now,state);
-            return true;
-        }
-        if (magic==RcProtocol::GPS_TELEMETRY_MAGIC && payloadSize==sizeof(RcProtocol::GpsTelemetryPacket)) {
-            memcpy(&state.pendingGpsTelemetry,raw,sizeof(state.pendingGpsTelemetry));
-            state.pendingGpsReceivedMs=now; state.pendingGpsValid=true;
-            commitGpsPair(now,state);
-            return true;
-        }
-        if (magic==RcProtocol::GPS_TIME_TELEMETRY_MAGIC && payloadSize==sizeof(RcProtocol::GpsTimeTelemetryPacket)) {
-            memcpy(&state.pendingGpsTimeTelemetry,raw,sizeof(state.pendingGpsTimeTelemetry));
-            state.pendingGpsTimeReceivedMs=now; state.pendingGpsTimeValid=true;
-            commitGpsPair(now,state);
-            return true;
         }
         if (magic == RcProtocol::UI_TELEMETRY_MAGIC &&
             payloadSize == sizeof(RcProtocol::UiTelemetryPacket))
@@ -495,7 +284,7 @@ namespace
         txPacket.rollAngleCd = command.rollAngleCd;
         txPacket.rollMountOffsetCd = offsetDegToCd(tuning.rollMountOffsetDeg);
         txPacket.pitchMountOffsetCd = offsetDegToCd(tuning.pitchMountOffsetDeg);
-        txPacket.controlFlags = state.tuneRequested ? RcProtocol::CONTROL_FLAG_TUNE_STREAM : 0;
+        txPacket.controlFlags = state.sdLogRequested && !inputs.armEnabled && !state.droneArmed ? RcProtocol::CONTROL_FLAG_SD_LOG : 0;
         if (inputs.armEnabled)
         {
             txPacket.controlFlags |= RcProtocol::CONTROL_FLAG_ARM_ENABLE;
@@ -541,6 +330,7 @@ bool RadioLink::begin(RadioState& state)
     radio.txDelay=150; // RF24 settling guard, no ACK or retry wait.
     radio.stopListening();
 
+    state = RadioState{};
     state.initialized = true;
     state.lastSendOk = false;
     state.linkActive = false;
@@ -555,7 +345,6 @@ bool RadioLink::begin(RadioState& state)
     state.txOkCount = 0;
     state.txFailCount = 0;
     state.lastSendTimeMs = 0;
-    clearTelemetry(state);
 
     windowMs=millis();
     windowSlots=windowRx=0;
@@ -608,7 +397,6 @@ static void launchConfig(const ImuTuningState& imuTuning,
     else return;
     if(started){
         ++state.configStarts;
-        tx.configDue=true;
         tx.startedUs=micros();
         tx.active=true;
     }else{
@@ -622,10 +410,8 @@ static void launchConfig(const ImuTuningState& imuTuning,
 static void launchRc(const ControlCommand& command,const ImuTuningState& tuning,
     const ControllerInputState& inputs,RadioState& state)
 {
-    // BASIC: one grant per 10 RC packets. In Tune, use spare slots for
-    // fragments. A disarmed config request also needs an application receipt.
-    tx.grant=(tx.configDue && !(state.txSequence&1U)) ||
-             state.txSequence%(state.tuneRequested?2U:10U)==0;
+    // Fixed BASIC schedule. Applied settings share the same return slots.
+    tx.grant=state.txSequence%10U==0;
     if(!sendRcPacket(command,tuning,inputs,state)){
         state.driverFault=true;
         ++state.driverErrors;
@@ -635,7 +421,6 @@ static void launchRc(const ControlCommand& command,const ImuTuningState& tuning,
     }
     const uint32_t us=micros();
     if(state.rcStarts)state.txMaxGapUs=max(state.txMaxGapUs,uint32_t(us-tx.rcStartedUs));
-    if(tx.grant)tx.configDue=false;
     tx.rcStartedUs=tx.startedUs=us;
     tx.active=true;
     tx.configAllowed=!tx.grant;
@@ -759,11 +544,6 @@ void RadioLink::update(const ControlCommand& command, const ImuTuningState& imuT
         launchConfig(imuTuning,positionTuning,altitudeTuning,inputs,state);
     }
 
-    if(state.altTuneValid&&uint32_t(now-state.altTuneLocalMs)>=500)state.altTuneValid=false;
-
-    if (state.gpsTelemetryValid && uint32_t(now - state.lastGpsTelemetryTimeMs) > 1000)
-        state.gpsTelemetryValid = false;
-
     if (state.telemetryValid && now - state.lastTelemetryTimeMs >= RcProtocol::FAST_TELEMETRY_FRESH_MS)
     {
         ++state.uiExpired;
@@ -772,7 +552,7 @@ void RadioLink::update(const ControlCommand& command, const ImuTuningState& imuT
 
     if (
         state.tuneTelemetryValid &&
-        now - state.lastTuneTelemetryTimeMs >= RcProtocol::FAST_TELEMETRY_FRESH_MS
+        now - state.lastTuneTelemetryTimeMs >= RcProtocol::IMU_FRESH_MS
     )
     {
         state.tuneTelemetryValid = false;

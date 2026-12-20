@@ -78,10 +78,10 @@ namespace
     };
 
     // Vùng chạm nút [ TRIM ] ở màn hình chính
-    ButtonRect btnTrimMain = {266, 2, 50, 30}; 
-    ButtonRect btnWifiMain = {212, 2, 50, 30};
+    ButtonRect btnTrimMain = {286, 2, 32, 30};
+    ButtonRect btnWifiMain = {252, 2, 32, 30};
     ButtonRect btnBackWifi  = {260, 2, 55, 30};
-    ButtonRect btnTune = {5, 2, 103, 30};
+    ButtonRect btnRec = {210, 2, 40, 30};
 
     // Các nút trên màn hình TRIM
     ButtonRect btnRollMinus  = {20,  60, 60, 40};
@@ -256,7 +256,7 @@ namespace
     // ========================================================
     // CÁC HÀM VẼ GIAO DIỆN CHÍNH CŨ GIỮ NGUYÊN
     // ========================================================
-    // Display age only. Radio/control validity and UDP retain their own deadlines.
+    // Display age only. Radio/control validity retain their own deadlines.
     constexpr uint32_t DISPLAY_WARN_MS=1000, DISPLAY_HOLD_MS=3000;
     constexpr uint32_t DL_WARN_MS=1000, DL_HOLD_MS=2500;
     struct PercentDisplay {
@@ -371,36 +371,19 @@ namespace
         static int8_t previousSelection = -2;
         static bool previousLocked = false;
         static String previousIp;
-        static String previousPc;
         const uint32_t now = millis();
         if (!force && uint32_t(now - lastStatusMs) < 200) return;
         lastStatusMs = now;
         const auto status = TelemetryUdp::wifiState();
         const int8_t selected = TelemetryUdp::selectedNetwork();
-        const bool locked = state.inputs.armEnabled || state.radio.droneArmed;
-        static int previousMode=-2;
-        static bool previousRequest=false;
-        const int mode=TelemetryStatus::uiFresh(state.radio,now) &&
-            (state.radio.uiSensorFlags&RcProtocol::UI_MODE_PRESENT)
-            ? int(bool(state.radio.uiSensorFlags&RcProtocol::UI_TUNE_STREAM)) : -1;
-        if(force || previousMode!=mode || previousRequest!=state.tuneRequested){
-            previousMode=mode;
-            previousRequest=state.tuneRequested;
-            drawButton(btnTune,state.tuneRequested?"TUNE ON":"TUNE OFF",
-                       state.tuneRequested?0x0320:ST77XX_BLUE,ST77XX_WHITE,2);
-            tft.fillRect(110,2,146,30,ST77XX_BLACK);
-            tft.setTextColor(mode==int(state.tuneRequested)?ST77XX_GREEN:ST77XX_YELLOW,ST77XX_BLACK);
-            drawCenteredText(mode<0?"FC --":mode?"FC TUNE":"FC BASIC",110,11,146,2);
-        }
+        const bool locked = !TelemetryStatus::groundConfirmed(state, now);
         const String ip = TelemetryUdp::localAddress();
-        const String pc = selected >= 0 ? TelemetryUdp::computerAddress(selected) : "";
         if (!force && status == previousState && selected == previousSelection &&
-            locked == previousLocked && ip == previousIp && pc == previousPc) return;
+            locked == previousLocked && ip == previousIp) return;
         previousState = status;
         previousSelection = selected;
         previousLocked = locked;
         previousIp = ip;
-        previousPc = pc;
         for (uint8_t i = 0; i < TelemetryUdp::networkCount() && i < 4; ++i)
         {
             const bool active = selected == static_cast<int8_t>(i);
@@ -427,17 +410,15 @@ namespace
             snprintf(text, sizeof(text), "IP: %s", ip.c_str());
             tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
             drawCenteredText(text, 0, 197, SCREEN_W, 1);
-            snprintf(text, sizeof(text), "PC: %s:8080", TelemetryUdp::computerAddress(selected));
-            drawCenteredText(text, 0, 210, SCREEN_W, 1);
         }
         else
         {
             tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-            drawCenteredText("UDP / WEB CHI BAT KHI CO WIFI", 0, 202, SCREEN_W, 1);
+            drawCenteredText("WEB CHI BAT KHI CO WIFI", 0, 202, SCREEN_W, 1);
         }
         tft.setTextColor(locked ? ST77XX_RED : ST77XX_WHITE, ST77XX_BLACK);
-        drawCenteredText(locked ? "DISARM DE DOI CHE DO" : state.tuneRequested ?
-            "CHAM TEN MANG DE KET NOI" : "BAT TUNE DE CHON WIFI", 0, 228, SCREEN_W, 1);
+        drawCenteredText(locked ? "CHO FC DISARM / ARM OFF" : "CHAM TEN MANG DE KET NOI",
+                         0, 228, SCREEN_W, 1);
     }
 
     void drawWifiScreen(const ControllerState& state)
@@ -445,6 +426,7 @@ namespace
         tft.fillScreen(ST77XX_BLACK);
         tft.setTextWrap(false);
         tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
+        drawCenteredText("WEB TUNING", 0, 10, 250, 2);
         drawButton(btnBackWifi, "BACK", ST77XX_BLUE, ST77XX_WHITE, 1);
         tft.drawFastHLine(0, 36, SCREEN_W, ST77XX_WHITE);
         drawWifiStatus(state, true);
@@ -490,6 +472,45 @@ namespace
         drawFlightValue(index,text,fresh ? 0 : ST77XX_YELLOW);
     }
 
+    void drawRecording(const ControllerState& state, uint32_t now, bool force)
+    {
+        const auto& r=state.radio;
+        const auto& sd=r.sd;
+        const bool fresh=r.sdFresh(now);
+        const bool recording=fresh && sd.state==RcProtocol::SD_LOG_RECORDING;
+        char detail[12];
+        const uint32_t seconds=sd.recordElapsedMs/1000;
+        uint16_t color=0x4208;
+        if (!fresh) strcpy(detail,"SD --");
+        else if (sd.state==RcProtocol::SD_LOG_NO_CARD) strcpy(detail,"NO SD");
+        else if (sd.state==RcProtocol::SD_LOG_ERROR) {
+            color=ST77XX_RED;
+            snprintf(detail,sizeof(detail),"ERR%02X",unsigned(sd.errorCode));
+        } else if (sd.droppedRecords && (!recording || seconds%2)) {
+            color=ST77XX_RED;
+            snprintf(detail,sizeof(detail),"D%lu",min(9999UL,(unsigned long)sd.droppedRecords));
+        } else if (recording) {
+            color=0xB000;
+            snprintf(detail,sizeof(detail),"%02u:%02u",unsigned(seconds/60%100),unsigned(seconds%60));
+        } else {
+            color=0x0320;
+            strcpy(detail,"SD OK");
+        }
+        const char* action=state.sdLogRequested ? "STOP" : "REC";
+        static char previous[12]={};
+        static uint16_t previousColor=0;
+        static bool previousRequest=false;
+        if(!force && previousColor==color && previousRequest==state.sdLogRequested &&
+           !strcmp(previous,detail))return;
+        strcpy(previous,detail);
+        previousColor=color;
+        previousRequest=state.sdLogRequested;
+        tft.fillRoundRect(btnRec.x,btnRec.y,btnRec.w,btnRec.h,5,color);
+        tft.setTextColor(ST77XX_WHITE,color);
+        drawCenteredText(action,btnRec.x,6,btnRec.w,1);
+        drawCenteredText(detail,btnRec.x,19,btnRec.w,1);
+    }
+
     void drawStaticLayout()
     {
         tft.fillScreen(ST77XX_BLACK);
@@ -517,6 +538,8 @@ namespace
 // ============================================================
 // KHỞI TẠO MÀN HÌNH & CẢM ỨNG
 // ============================================================
+bool DisplayUI::wifiScreen() { return currentUiState == UiState::WIFI_SCREEN; }
+
 void DisplayUI::begin()
 {
     pinMode(Pins::TFT_CS, OUTPUT);
@@ -568,19 +591,13 @@ void DisplayUI::update(ControllerState& state)
     {
         if (pressed && btnBackWifi.contains(tx, ty))
         {
+            TelemetryUdp::turnOff();
             currentUiState = UiState::MAIN_SCREEN;
             forceRedrawMain = true;
             return;
         }
-        if (pressed && !state.inputs.armEnabled && !state.radio.droneArmed)
+        if (pressed && TelemetryStatus::groundConfirmed(state,now))
         {
-            if(btnTune.contains(tx,ty)){
-                if(!state.tuneRequested) state.tuneRequested=true;
-                else if(TelemetryUdp::turnOff()) state.tuneRequested=false;
-                drawWifiStatus(state,true);
-                return;
-            }
-            if(!state.tuneRequested) return;
             for (uint8_t i = 0; i < TelemetryUdp::networkCount() && i < 4; ++i)
             {
                 if (wifiRows[i].contains(tx, ty))
@@ -602,6 +619,12 @@ void DisplayUI::update(ControllerState& state)
         drawTrimMenu(state);
         return;
     }
+    if (pressed && btnRec.contains(tx, ty) && !state.inputs.armEnabled && !state.radio.droneArmed)
+    {
+        if (state.sdLogRequested) state.sdLogRequested=false;
+        else if (TelemetryStatus::groundConfirmed(state,now) && state.radio.sdFresh(now) &&
+                 state.radio.sd.state==RcProtocol::SD_LOG_READY) state.sdLogRequested=true;
+    }
     if (pressed && btnWifiMain.contains(tx, ty))
     {
         currentUiState = UiState::WIFI_SCREEN;
@@ -615,6 +638,7 @@ void DisplayUI::update(ControllerState& state)
     lastUpdateTime = now;
     if (redraw) { drawStaticLayout(); forceRedrawMain = false; }
     const RadioState& r = state.radio;
+    drawRecording(state,now,redraw);
     const bool slow=redraw || now-lastSlowUpdate>=500;
     if (slow) lastSlowUpdate=now;
     const bool uiFresh=r.uiReceived && now-r.lastTelemetryTimeMs<DISPLAY_WARN_MS;
@@ -640,8 +664,7 @@ void DisplayUI::update(ControllerState& state)
                       dlSeen && dlAge>=DL_WARN_MS,paused,r.driverFault,redraw);
     previousPaused=paused;
     previousFault=r.driverFault;
-    // SAT/FIX belongs to the frequent UIT4 status snapshot. Native GPS
-    // position/time/accuracy packets retain their own TTL for UDP consumers.
+    // SAT/FIX belongs to the frequent UIT4 status snapshot.
     const bool displayGpsFresh=recentUi;
     const bool displayGpsStale=recentUi && !uiFresh;
     const uint16_t displayGpsFlags = displayGpsFresh ? r.gpsUiFlags : 0;
