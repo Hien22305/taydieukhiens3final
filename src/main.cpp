@@ -1,6 +1,5 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -39,6 +38,14 @@ ControllerState ui;
 RadioState radio, published;
 QueueHandle_t pilotBox, settingsBox;
 SemaphoreHandle_t uiLock, snapshotLock;
+TaskHandle_t radioTaskHandle = nullptr;
+
+void IRAM_ATTR onTurnTimer()
+{
+    BaseType_t woken = pdFALSE;
+    if (radioTaskHandle) vTaskNotifyGiveFromISR(radioTaskHandle, &woken);
+    if (woken) portYIELD_FROM_ISR();
+}
 
 void publishSettings()
 {
@@ -83,13 +90,17 @@ void inputTask(void*)
 
 void radioTask(void*)
 {
-    // Wake only this task after a granted RC frame. The timer never touches SPI.
-    esp_timer_create_args_t args{};
-    args.callback=[](void* owner){xTaskNotifyGive(static_cast<TaskHandle_t>(owner));};
-    args.arg=xTaskGetCurrentTaskHandle();
-    args.name="rc_turn";
-    esp_timer_handle_t turnTimer=nullptr;
-    const bool timerReady=esp_timer_create(&args,&turnTimer)==ESP_OK;
+    // Hardware timer attached on Core 1 so Wi-Fi/NVS work on Core 0 cannot
+    // delay waking RadioTask for the RX return window. Never touches SPI.
+    radioTaskHandle = xTaskGetCurrentTaskHandle();
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    hw_timer_t* turnTimer = timerBegin(1000000);
+    if (turnTimer) timerAttachInterrupt(turnTimer, &onTurnTimer);
+#else
+    hw_timer_t* turnTimer = timerBegin(0, 80, true);
+    if (turnTimer) timerAttachInterrupt(turnTimer, &onTurnTimer, true);
+#endif
+    const bool timerReady = turnTimer != nullptr;
     Pilot p;
     Settings tuning;
     // Start the slot clock only once the input task has produced a full sample.
@@ -129,7 +140,19 @@ void radioTask(void*)
             const bool granted=launch && RadioLink::awaitingReturnTurn();
             if(granted){
                 interval=nominal+2;
-                if(timerReady)esp_timer_start_once(turnTimer,1500);
+                if(timerReady){
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+                    timerStop(turnTimer);
+                    timerWrite(turnTimer, 0);
+                    timerAlarm(turnTimer, 1500, false, 0);
+                    timerStart(turnTimer);
+#else
+                    timerAlarmDisable(turnTimer);
+                    timerWrite(turnTimer, 0);
+                    timerAlarmWrite(turnTimer, 1500, false);
+                    timerAlarmEnable(turnTimer);
+#endif
+                }
             }else if(compensate && launch && !radio.driverFault){
                 interval=nominal-2;
             }
@@ -201,7 +224,8 @@ void csvTask(void*)
         "rc_pct,rc_report_age_ms,fc_rc_received,fc_rc_missing,fc_rc_max_gap_ms,fc_rc_span_ms,"
         "fc_rc_total,fc_rc_gap_max_ms,fc_down_started_total,down_gap_max_ms,"
         "rx_skip_total,rx_open_max_us,rx_open_ge1900_total,rx_miss_ge1900_total,"
-        "rx_short_miss_total,rx_open_last_hit_us,rx_open_last_miss_us,rx_close_last_miss_us";
+        "rx_short_miss_total,rx_open_last_hit_us,rx_open_last_miss_us,rx_close_last_miss_us,"
+        "rx_7ms_total,rx_7ms_pending_total,rx_7ms_recovered_total,rx_poll_gap_max_us,rx_after_tx_total";
     bool needHeader=true, uartHeader=true;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -226,7 +250,7 @@ void csvTask(void*)
         const int n=snprintf(row,sizeof row,
             "%u,%u,%u,%u,%u,%d,%u,%u,%u,%u,"
             "%u,%u,%u,%u,%u,%u,%d,%u,%u,%d,%u,%04X,%u,%s,"
-            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
             now,r.uiFcMs,unsigned(WiFi.status()==WL_CONNECTED),r.rcHz,r.inputHz,
             r.linkStatsValid?int(r.downPercent):-1,r.downHz,r.radioPowerLevel,
             r.rcStarts,r.configStarts,r.txOkCount,r.txFailCount,r.downSlots,r.downMissed,
@@ -243,7 +267,8 @@ void csvTask(void*)
             unsigned(r.rcReport.maxGapMs),unsigned(r.rcReport.spanMs),
             r.rcReport.receivedTotal,r.rcReport.maxGapTotalMs,r.rcReport.downStarts,r.downMaxGapMs,
             r.rxSkipped,r.rxOpenMaxUs,r.rxLate,r.rxLateMiss,r.rxShort,
-            r.rxHitUs,r.rxMissUs,r.rxCloseUs);
+            r.rxHitUs,r.rxMissUs,r.rxCloseUs,
+            r.rxDeadline,r.rxPending,r.rxRecovered,r.rxPollGapUs,r.rxAfterTx);
         if(n>0 && size_t(n)<sizeof row) {
             Serial0.write((const uint8_t*)row,n);
             if(usb) Serial.write((const uint8_t*)row,n);

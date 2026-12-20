@@ -256,25 +256,45 @@ namespace
     // ========================================================
     // CÁC HÀM VẼ GIAO DIỆN CHÍNH CŨ GIỮ NGUYÊN
     // ========================================================
-    void drawLinkIndicator(const RadioState& radio, bool paused, uint32_t now)
-    {
-        const bool known=radio.rcKnown(now);
-        const uint8_t pct=radio.linkQualityPercent;
-        const uint16_t color=paused || radio.driverFault ? ST77XX_RED :
-            !known || radio.rcStale(now) ? ST77XX_YELLOW :
-            pct>=95 ? ST77XX_GREEN : pct>=70 ? ST77XX_YELLOW : ST77XX_RED;
-        tft.fillRect(88, 1, 120, 10, ST77XX_BLACK);
-        tft.setTextColor(color, ST77XX_BLACK);
-        char text[24];
-        if (radio.driverFault) snprintf(text,sizeof(text),"TX ERROR");
-        else if (paused) snprintf(text,sizeof(text),"TX PAUSED");
-        else {
-            char up[6]="?",down[6]="?";
-            if(known)snprintf(up,sizeof(up),"%u%%",unsigned(pct));
-            if(radio.linkStatsValid)snprintf(down,sizeof(down),"%u%%",unsigned(radio.downPercent));
-            snprintf(text,sizeof(text),"RC %s DL %s MA",up,down);
+    // Display age only. Radio/control validity and UDP retain their own deadlines.
+    constexpr uint32_t DISPLAY_WARN_MS=800, DISPLAY_HOLD_MS=1600;
+    struct PercentDisplay {
+        uint8_t value=255;
+        uint32_t changed=0;
+        void update(uint8_t pct,bool known,bool stale,uint32_t now){
+            if(!known){value=255;return;}
+            if(value==255 || (!stale && (pct+3<=value || now-changed>=1000U))){
+                value=pct;
+                changed=now;
+            }
         }
-        drawCenteredText(text, 88, 2, 120, 1);
+    };
+    void drawLinkIndicator(uint8_t up,uint8_t down,bool upOld,bool downOld,
+                           bool paused,bool fault,bool redraw)
+    {
+        static uint32_t last=0;
+        const uint32_t key=up|(uint32_t(down)<<8)|(upOld<<16)|(downOld<<17)|
+            (paused<<18)|(fault<<19);
+        if(!redraw && key==last)return;
+        last=key;
+        tft.fillRect(88,1,120,10,ST77XX_BLACK);
+        if(fault||paused){
+            tft.setTextColor(ST77XX_RED,ST77XX_BLACK);
+            drawCenteredText(fault?"TX ERROR":"TX PAUSED",88,2,120,1);
+            return;
+        }
+        auto field=[](int x,const char* label,uint8_t pct,bool old){
+            char text[12];
+            if(pct==255)snprintf(text,sizeof(text),"%s --",label);
+            else snprintf(text,sizeof(text),"%s %u%%",label,unsigned(pct));
+            tft.setTextColor(pct==255?ST77XX_RED:old?ST77XX_YELLOW:
+                pct>=95?ST77XX_GREEN:pct>=70?ST77XX_YELLOW:ST77XX_RED,ST77XX_BLACK);
+            drawCenteredText(text,x,2,48,1);
+        };
+        field(88,"RC",up,upOld);
+        field(136,"DL",down,downOld);
+        tft.setTextColor(ST77XX_WHITE,ST77XX_BLACK);
+        drawCenteredText("MA",184,2,24,1);
     }
 
     void drawBatteryStatus(uint8_t percent, float voltage)
@@ -309,7 +329,7 @@ namespace
                          ARM_X, STATUS_Y + 3, ARM_W, 1);
         tft.setTextColor(!fresh ? ST77XX_YELLOW : armed || armEnabled ? ST77XX_RED : ST77XX_GREEN,
                          ST77XX_BLACK);
-        drawCenteredText(!seen ? "FC ?" : armed ? "FC ARM" : "DISARM", ARM_X, STATUS_Y + 13, ARM_W, 2);
+        drawCenteredText(!seen ? "FC --" : armed ? "FC ARM" : "DISARM", ARM_X, STATUS_Y + 13, ARM_W, 2);
     }
 
     void drawModeStatus(FlightMode mode,bool active=true)
@@ -323,7 +343,6 @@ namespace
     }
 
     // TFT only. Preserve the last measurement or fault for short return-path gaps.
-    constexpr uint32_t DISPLAY_HOLD_MS=3000;
     void drawDronePower(bool valid, bool fresh, float voltage, float current)
     {
         tft.fillRect(0, 1, 86, 31, ST77XX_BLACK);
@@ -370,7 +389,7 @@ namespace
                        state.tuneRequested?0x0320:ST77XX_BLUE,ST77XX_WHITE,2);
             tft.fillRect(110,2,146,30,ST77XX_BLACK);
             tft.setTextColor(mode==int(state.tuneRequested)?ST77XX_GREEN:ST77XX_YELLOW,ST77XX_BLACK);
-            drawCenteredText(mode<0?"FC ?":mode?"FC TUNE":"FC BASIC",110,11,146,2);
+            drawCenteredText(mode<0?"FC --":mode?"FC TUNE":"FC BASIC",110,11,146,2);
         }
         const String ip = TelemetryUdp::localAddress();
         const String pc = selected >= 0 ? TelemetryUdp::computerAddress(selected) : "";
@@ -457,16 +476,11 @@ namespace
         drawCenteredText(value, c.x, c.y + 18, c.w, size);
     }
 
-    // A stale fault stays yellow. Never restore a number after an invalid report.
     void drawEstimate(uint8_t index, bool seen, bool fresh, bool valid,
                       bool canShowOld, float value)
     {
-        if (!seen || (!fresh && !canShowOld)) {
-            drawFlightValue(index,"NO DATA",ST77XX_YELLOW);
-            return;
-        }
-        if (!valid) {
-            drawFlightValue(index,"INVALID",fresh ? ST77XX_RED : ST77XX_YELLOW);
+        if(!seen || !valid || !canShowOld){
+            drawFlightValue(index,"--",seen && !valid && fresh ? ST77XX_RED : ST77XX_YELLOW);
             return;
         }
         char text[24];
@@ -533,9 +547,9 @@ void DisplayUI::update(ControllerState& state)
     static uint32_t lastUpdateTime = 0;
     static bool wasTouched = false;
     static uint32_t lastSlowUpdate=0;
-    static bool previousKnown=false, previousStale=false, previousPowerValid=false;
+    static bool previousPowerValid=false;
     static bool previousPaused=false, previousFault=false;
-    static uint8_t previousPercent=0,previousDown=255;
+    static PercentDisplay up,down;
     static int32_t previousVoltage=0, previousCurrent=0;
     static ControllerInputState lastInputs;
     int16_t tx = 0, ty = 0;
@@ -595,17 +609,14 @@ void DisplayUI::update(ControllerState& state)
     }
     const bool redraw = forceRedrawMain;
     const bool paused=state.radio.txPaused(now);
-    const bool known=state.radio.rcKnown(now);
-    const bool stale=known && state.radio.rcStale(now);
-    const bool linkChanged=paused!=previousPaused || state.radio.driverFault!=previousFault ||
-                           known!=previousKnown || stale!=previousStale;
+    const bool linkChanged=paused!=previousPaused || state.radio.driverFault!=previousFault;
     if (!redraw && !linkChanged && now - lastUpdateTime < DISPLAY_UPDATE_INTERVAL_MS) return;
     lastUpdateTime = now;
     if (redraw) { drawStaticLayout(); forceRedrawMain = false; }
     const RadioState& r = state.radio;
     const bool slow=redraw || now-lastSlowUpdate>=500;
     if (slow) lastSlowUpdate=now;
-    const bool uiFresh=TelemetryStatus::uiFresh(r,now);
+    const bool uiFresh=r.uiReceived && now-r.lastTelemetryTimeMs<DISPLAY_WARN_MS;
     const bool recentUi=r.uiReceived && uint32_t(now-r.lastTelemetryTimeMs)<DISPLAY_HOLD_MS;
     static bool previousPowerFresh=false;
     if (redraw || recentUi!=previousPowerValid || uiFresh!=previousPowerFresh ||
@@ -617,23 +628,21 @@ void DisplayUI::update(ControllerState& state)
         previousVoltage=r.droneBatteryMillivolts;
         previousCurrent=r.droneCurrentMilliamps;
     }
-    const uint8_t down=r.linkStatsValid?r.downPercent:255;
-    if (redraw || linkChanged || r.linkQualityPercent!=previousPercent || down!=previousDown)
-    {
-        drawLinkIndicator(r,paused,now);
-        previousPaused=paused;
-        previousFault=r.driverFault;
-        previousKnown=known;
-        previousStale=stale;
-        previousPercent=r.linkQualityPercent;
-        previousDown=down;
-    }
+    const uint32_t rcAge=now-r.rcReportMs, dlAge=now-r.lastPayloadMs;
+    // The RC report validity bit expires in the transport at 1 s. A complete
+    // measurement window remains available for the yellow display interval.
+    const bool rcSeen=r.rcReport.magic && r.rcReport.spanMs && rcAge<DISPLAY_HOLD_MS;
+    const bool dlSeen=r.linkStatsValid && r.downReceived && dlAge<600U;
+    up.update(r.linkQualityPercent,rcSeen,rcAge>=DISPLAY_WARN_MS,now);
+    down.update(r.downPercent,dlSeen,dlAge>=300U,now);
+    drawLinkIndicator(up.value,down.value,rcSeen && rcAge>=DISPLAY_WARN_MS,
+                      dlSeen && dlAge>=300U,paused,r.driverFault,redraw);
+    previousPaused=paused;
+    previousFault=r.driverFault;
     // SAT/FIX belongs to the frequent UIT4 status snapshot. Native GPS
     // position/time/accuracy packets retain their own TTL for UDP consumers.
-    const uint32_t displayGpsAge = uint32_t(now - r.lastTelemetryTimeMs);
-    const bool displayGpsFresh =
-        (r.telemetryValid || r.lastTelemetryTimeMs != 0) && displayGpsAge < 1000U;
-    const bool displayGpsStale = displayGpsFresh && displayGpsAge >= 300U;
+    const bool displayGpsFresh=recentUi;
+    const bool displayGpsStale=recentUi && !uiFresh;
     const uint16_t displayGpsFlags = displayGpsFresh ? r.gpsUiFlags : 0;
     const uint8_t displayGpsUsed = displayGpsFresh ? r.gpsSatellitesUsed : 0;
     const uint8_t displayGpsView = displayGpsFresh ? r.gpsSatellitesView : 0;
@@ -651,7 +660,7 @@ void DisplayUI::update(ControllerState& state)
         previousGpsUsed=displayGpsUsed; previousGpsView=displayGpsView;
         char status[24], seen[5], used[5];
         uint16_t color = ST77XX_YELLOW;
-        if (!displayGpsFresh) { snprintf(status, sizeof(status), "NO DATA"); color = ST77XX_RED; }
+        if (!displayGpsFresh) { snprintf(status, sizeof(status), "SAT --"); color = ST77XX_RED; }
         else if (!(displayGpsFlags & RcProtocol::GPS_LINK)) { snprintf(status, sizeof(status), "GPS LOST"); color = ST77XX_RED; }
         else {
             if (displayGpsFlags & RcProtocol::GPS_VIEW) snprintf(seen, sizeof(seen), "%u", displayGpsView);
@@ -673,16 +682,18 @@ void DisplayUI::update(ControllerState& state)
         RcProtocol::UI_ORIGIN_STATE_SHIFT);
     const uint8_t displayOriginProgress = uint8_t((r.uiSensorFlags & RcProtocol::UI_ORIGIN_PROGRESS_MASK) >>
         RcProtocol::UI_ORIGIN_PROGRESS_SHIFT);
-    const bool displayOriginValid = TelemetryStatus::uiFresh(r, now) &&
+    const bool displayOriginValid = recentUi &&
         (r.uiSensorFlags & RcProtocol::UI_ORIGIN_PRESENT) &&
         displayOriginState <= RcProtocol::UI_ORIGIN_READY && displayOriginProgress <= 100 &&
         (displayOriginState != RcProtocol::UI_ORIGIN_READY || displayOriginProgress == 100);
-    static bool previousOriginValid = false;
+    const bool readyFresh=displayOriginValid && displayOriginState==RcProtocol::UI_ORIGIN_READY && uiFresh;
+    static bool previousOriginValid = false, previousReadyFresh=false;
     static uint8_t previousOriginState = 0, previousOriginProgress = 0;
-    if (redraw || displayOriginValid != previousOriginValid ||
+    if (redraw || readyFresh!=previousReadyFresh || displayOriginValid != previousOriginValid ||
         (displayOriginValid && (displayOriginState != previousOriginState ||
          displayOriginProgress != previousOriginProgress)))
     {
+        previousReadyFresh=readyFresh;
         previousOriginValid = displayOriginValid;
         previousOriginState = displayOriginState;
         previousOriginProgress = displayOriginProgress;
@@ -690,7 +701,7 @@ void DisplayUI::update(ControllerState& state)
         uint16_t homeColor = ST77XX_YELLOW;
         if (!displayOriginValid) { snprintf(homeStatus, sizeof(homeStatus), "HOME --"); homeColor = ST77XX_RED; }
         else if (displayOriginState == RcProtocol::UI_ORIGIN_READY) {
-            snprintf(homeStatus, sizeof(homeStatus), "HOME READY"); homeColor = ST77XX_GREEN;
+            snprintf(homeStatus, sizeof(homeStatus), "HOME READY"); if(readyFresh)homeColor = ST77XX_GREEN;
         }
         else if (displayOriginState == RcProtocol::UI_ORIGIN_COLLECT)
             snprintf(homeStatus, sizeof(homeStatus), "HOME %u%%", displayOriginProgress);
@@ -704,8 +715,9 @@ void DisplayUI::update(ControllerState& state)
         lroundf(state.inputs.batteryVoltage * 100) != lroundf(lastInputs.batteryVoltage * 100))
         drawBatteryStatus(state.inputs.batteryPercent, state.inputs.batteryVoltage);
     // The physical switch alone does not confirm the aircraft is armed.
-    const bool fcFresh=TelemetryStatus::imuFresh(r,now);
-    const bool fcSeen=r.tuneTelemetryValid || r.lastTuneTelemetryTimeMs!=0;
+    const uint32_t fcAge=now-r.lastTuneTelemetryTimeMs;
+    const bool fcSeen=(r.tuneTelemetryValid || r.lastTuneTelemetryTimeMs) && fcAge<DISPLAY_HOLD_MS;
+    const bool fcFresh=fcSeen && fcAge<DISPLAY_WARN_MS;
     const bool imuValid=(r.imuTelemetry.statusFlags&RcProtocol::STATE_IMU_VALID)!=0;
     static uint8_t previousFc=0;
     const uint8_t fc=(fcSeen?1U:0U) | (fcFresh?2U:0U) |
@@ -724,12 +736,11 @@ void DisplayUI::update(ControllerState& state)
                  recentUi,r.droneAltitudeEstimateCm);
     drawEstimate(1,r.uiReceived!=0,uiFresh,isfinite(r.droneVerticalVelocityCms),
                  recentUi,r.droneVerticalVelocityCms);
-    const bool motionFresh=TelemetryStatus::motionFresh(r,now);
-    const bool speedValid=(r.motion.flags&RcProtocol::MOTION_SPEED_VALID)!=0;
     const uint32_t motionAge=now-r.motionReceivedMs;
-    const uint16_t speedFlags=TelemetryStatus::motionFlags(r,now);
-    const bool speedFresh=motionFresh && (!speedValid || (speedFlags&RcProtocol::MOTION_SPEED_VALID));
-    const bool recentSpeed=motionAge<DISPLAY_HOLD_MS && (!speedValid || motionAge+r.motion.speedAgeMs<DISPLAY_HOLD_MS);
+    const bool speedValid=(r.motion.flags&RcProtocol::MOTION_SPEED_VALID)!=0;
+    const bool recentSpeed=motionAge<DISPLAY_HOLD_MS && motionAge+r.motion.speedAgeMs<DISPLAY_HOLD_MS;
+    const bool speedFresh=motionAge<DISPLAY_WARN_MS && motionAge+r.motion.speedAgeMs<DISPLAY_WARN_MS;
+    const uint16_t speedFlags=r.motion.flags;
     drawEstimate(2,r.motionValid,speedFresh,speedValid,recentSpeed,r.motion.speedCms10*.1f);
     // Label only; both sources remain cm/s. Redraw when source changes.
     static uint8_t lastSpeedSource=255;
@@ -737,7 +748,7 @@ void DisplayUI::update(ControllerState& state)
     const bool mixed=(speedFlags&(RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_SOURCE_GPS))==
         (RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_SOURCE_GPS);
     const bool useGpsSpeed=(speedFlags&RcProtocol::MOTION_SOURCE_GPS)!=0;
-    const uint8_t source=speedFresh && speedValid ? (predicted?3:(mixed?4:(useGpsSpeed?2:1))) : 0;
+    const uint8_t source=r.motionValid && recentSpeed && speedValid ? (predicted?3:(mixed?4:(useGpsSpeed?2:1))) : 0;
     if (redraw || source!=lastSpeedSource) {
         const FlightCard& c=flightCards[2];
         tft.fillRect(c.x+2,c.y+2,c.w-4,14,ST77XX_BLACK);
@@ -747,12 +758,14 @@ void DisplayUI::update(ControllerState& state)
             c.x,c.y+5,c.w,1);
         lastSpeedSource=source;
     }
-    const float distance=TelemetryStatus::distanceFromStartM(r,now);
-    if(isfinite(distance))snprintf(text,sizeof(text),"%.1f",distance);
+    const bool distanceKnown=r.motionValid && (r.motion.flags&RcProtocol::MOTION_DISTANCE_VALID) &&
+        motionAge<DISPLAY_HOLD_MS && motionAge+r.motion.positionAgeMs<DISPLAY_HOLD_MS;
+    if(distanceKnown)snprintf(text,sizeof(text),"%.1f",r.motion.distanceCm*.01f);
     else snprintf(text,sizeof(text),"--");
-    drawFlightValue(6,text);
+    drawFlightValue(6,text,distanceKnown && motionAge+r.motion.positionAgeMs<DISPLAY_WARN_MS ?
+                    ST77XX_WHITE:ST77XX_YELLOW);
     static uint16_t lastDistanceLabel=0xFFFFU;
-    const uint16_t motionFlags=TelemetryStatus::motionFlags(r,now);
+    const uint16_t motionFlags=distanceKnown?r.motion.flags:0;
     const uint16_t distanceLabel=motionFlags&(RcProtocol::MOTION_SOURCE_GPS|RcProtocol::MOTION_SOURCE_FLOW|RcProtocol::MOTION_LOCAL_REFERENCE|RcProtocol::MOTION_PREDICTED);
     if(redraw||distanceLabel!=lastDistanceLabel) {
         lastDistanceLabel=distanceLabel;

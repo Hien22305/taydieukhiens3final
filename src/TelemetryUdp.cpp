@@ -161,6 +161,8 @@ namespace
                 return;
             }
             if (!WiFi.setSleep(false)) { failWifiConnection(); return; }
+            // Keep enough range for 1 wall while reducing near-field RF and 3.3V peak spikes.
+            WiFi.setTxPower(WIFI_POWER_13dBm);
             const auto& profile = TelemetryNetworkConfig::networks[selectedProfile];
             attemptStartedMs = millis();
             wifiPhase = WifiPhase::Connecting;

@@ -82,6 +82,7 @@ struct RadioState
     uint32_t downSlots=0, downReceived=0, downMissed=0, payloadRejected=0;
     uint32_t downMaxGapMs=0, downHz=0;
     uint32_t rxSkipped=0,rxOpenMaxUs=0,rxLate=0,rxLateMiss=0,rxShort=0;
+    uint32_t rxDeadline=0,rxPending=0,rxRecovered=0,rxPollGapUs=0,rxAfterTx=0;
     uint32_t rxHitUs=0,rxMissUs=0,rxCloseUs=0;
     uint32_t uiReceived=0, uiInvalidAlt=0, uiExpired=0, uiMaxGapMs=0, uiFcMs=0;
     uint16_t rcHz=0, inputHz=0;
@@ -96,10 +97,7 @@ struct RadioState
     };
     RcProtocol::MotionTelemetryPacket motion{};
     bool motionValid=false;uint32_t motionReceivedMs=0;
-    struct EpochRecord { RcProtocol::GpsEpochTelemetry data{};uint32_t sampleLocalMs=0; };
-    RcProtocol::GpsEpochTelemetry gpsEpoch{};
-    bool gpsEpochValid=false;uint32_t gpsEpochSampleLocalMs=0;
-    CompactStage epochPending,horizontalPending;
+    CompactStage horizontalPending;
     CompactStage posWaitDebugPending;
     PosWaitDebug::Snapshot posWaitDebug{};
     bool posWaitDebugValid=false;
@@ -107,10 +105,6 @@ struct RadioState
     RcProtocol::HorizontalTuneTelemetry horizontal{};
     bool horizontalValid=false;uint32_t horizontalCaptureLocalMs=0;
     uint16_t horizontalSnapshotId=0;
-    EpochRecord epochQueue[16]{};uint8_t epochHead=0,epochCount=0;
-    uint32_t epochQueueDropped=0;
-    struct QualityRecord {uint32_t sequence=0,receivedMs=0;uint32_t hAcc=0,vAcc=0,sAcc=0;bool valid=false;};
-    QualityRecord qualityCache[16]{};uint8_t qualityHead=0;
     RcProtocol::PosFusionFast posFusionFast{};
     WindTune::Fast windFast{};
     WindTune::Diag windDiag{};
@@ -139,46 +133,10 @@ struct RadioState
     uint16_t posFusionFastId=0;
     RcProtocol::PositionConfigAckPacket posFusionApplied{};
     bool posFusionAppliedValid=false;uint32_t posFusionAppliedLocalMs=0;
-    RcProtocol::GpsTuneTelemetry gpsTune{};
-    RcProtocol::GpsDebugTelemetry gpsDebug{};
-    CompactStage tunePending,debugPending;
-    bool gpsTuneValid=false,gpsDebugValid=false;
-    uint32_t gpsTuneCaptureMs=0,gpsDebugCaptureMs=0;
     bool pidAckValid=false;uint32_t pidAppliedRevision=0;
     bool altitudeAckValid=false;uint32_t altitudeAppliedRevision=0;
 
-
-    struct RawRecord {RcProtocol::GpsRawSnapshot sample{};uint32_t completeMs=0;uint16_t assemblyMs=0;};
-    RawRecord rawQueue[16]{};uint8_t rawHead=0,rawCount=0;
-    uint8_t rawBytes[96]={},rawMask=0;uint16_t rawId=0;
-    bool rawPending=false,rawHaveSequence=false;
-    uint32_t rawStartMs=0,rawLastMs=0,rawSession=0,rawSequence=0;
-    uint32_t rawCompleted=0,rawMissing=0,rawIncomplete=0,rawMalformed=0,rawDuplicate=0,rawQueueDrops=0,rawUdpFails=0;
     RcProtocol::AltTunePacket altTune{};bool altTuneValid=false;uint32_t altTuneLocalMs=0;
-
-    RcProtocol::PositionDebugSnapshot positionDebugTelemetry{};
-    bool positionDebugTelemetryValid=false, positionTuneFromDebug=false;
-    uint32_t lastPositionDebugTelemetryMs=0;
-    uint16_t positionDebugSnapshotId=0, positionDebugSourceAgeMs=0;
-    uint8_t positionDebugPendingBytes[RcProtocol::POSITION_DEBUG_PART_COUNT*RcProtocol::POSITION_DEBUG_PART_BYTES]{};
-    uint32_t positionDebugPartReceivedMs[RcProtocol::POSITION_DEBUG_PART_COUNT]{};
-    uint16_t positionDebugPartAgeMs[RcProtocol::POSITION_DEBUG_PART_COUNT]{};
-    uint16_t positionDebugPendingId=0;
-    uint8_t positionDebugPendingMask=0;
-    uint32_t positionDebugPendingStartMs=0;
-    bool positionDebugPendingValid=false;
-    // Transport diagnostics, independent of flight/TFT values.
-    uint32_t positionDebugPartsReceived=0, positionDebugSnapshotsCompleted=0;
-    uint32_t positionDebugIncompleteSnapshots=0, positionDebugExpiredSnapshots=0;
-    RcProtocol::PositionTuneTelemetryPacket positionTuneTelemetry{};
-    bool positionTuneTelemetryValid=false;
-    uint32_t lastPositionTuneTelemetryMs=0;
-    RcProtocol::GpsDiagnosticTelemetryPacket gpsDiagnosticTelemetry{};
-    bool gpsDiagnosticTelemetryValid=false;
-    uint32_t lastGpsDiagnosticTelemetryMs=0;
-    RcProtocol::NavigationTelemetryPacket navigationTelemetry{};
-    bool navigationTelemetryValid=false;
-    uint32_t lastNavigationTelemetryMs=0;
     bool initialized = false;
     bool lastSendOk = false;
     bool linkActive = false;
@@ -201,18 +159,6 @@ struct RadioState
     bool tuneTelemetryValid = false;
     // GPS39: keep complete snapshots separate from the two pending GPS halves.
     RcProtocol::TuneTelemetryPacket imuTelemetry{};
-    // A tiny history lets PWR1 join its IMU1 even if one packet arrives late.
-    static constexpr uint8_t IMU_HISTORY_SIZE = 4;
-    RcProtocol::TuneTelemetryPacket imuHistory[IMU_HISTORY_SIZE]{};
-    uint32_t imuHistoryReceivedMs[IMU_HISTORY_SIZE]{};
-    uint8_t imuHistoryCount = 0, imuHistoryNext = 0;
-    RcProtocol::PowerMotorTelemetryPacket pendingPowerTelemetry{};
-    bool pendingPowerValid = false;
-    uint32_t pendingPowerReceivedMs = 0;
-    RcProtocol::PowerMotorTelemetryPacket powerTelemetry{};
-    RcProtocol::TuneTelemetryPacket powerImuTelemetry{};
-    bool powerTelemetryValid = false;
-    uint32_t lastPowerTelemetryTimeMs = 0, powerImuReceivedMs = 0;
     RcProtocol::GpsExtendedTelemetryPacket gpsExtendedTelemetry{};
     bool gpsExtendedValid=false;
     uint32_t gpsExtendedReceivedMs=0;
@@ -228,9 +174,8 @@ struct RadioState
     uint16_t uiSensorFlags = 0;
     float droneGyroYawDps = 0.0f;
     RcProtocol::GpsTelemetryPacket gpsTelemetry{};
-    RcProtocol::MagTelemetryPacket magTelemetry{};
-    bool gpsTelemetryValid = false, magTelemetryValid = false;
-    uint32_t lastGpsTelemetryTimeMs = 0, lastMagTelemetryTimeMs = 0;
+    bool gpsTelemetryValid = false;
+    uint32_t lastGpsTelemetryTimeMs = 0;
     uint8_t gpsSatellitesUsed = 0, gpsSatellitesView = 0, gpsFixType = 0;
     uint16_t gpsUiFlags = 0;
 
@@ -348,116 +293,6 @@ struct ControllerState
     RadioState radio;
     ControllerInputState inputs;
 };
-
-// No control values are consumed here. A row is committed only when every
-// part of the same immutable FC snapshot arrived before transport expiry.
-// Delayed complete snapshots may be logged with Debug Fresh=0.
-
-namespace RawTelemetryTransport {
-inline bool accept(const RcProtocol::GpsRawFragment& p,uint32_t now,RadioState& r){
- using namespace RcProtocol;
- if(p.magic!=GPS_RAW_MAGIC||p.version!=GPS_RAW_VERSION||p.part>=GPS_RAW_PARTS){++r.rawMalformed;return false;}
- if(r.rawPending&&uint32_t(now-r.rawStartMs)>=GPS_RAW_TRANSFER_TIMEOUT_MS){
-  if(r.rawMask&&r.rawMask!=15)++r.rawIncomplete;
-  r.rawPending=false;
- }
- if(!r.rawPending||p.snapshotId!=r.rawId){
-  if(r.rawPending&&r.rawMask&&r.rawMask!=15)++r.rawIncomplete;
-  r.rawPending=true;r.rawId=p.snapshotId;r.rawMask=0;r.rawStartMs=now;
- }
- const uint8_t bit=uint8_t(1U<<p.part);if(r.rawMask&bit){++r.rawDuplicate;return true;}
- memcpy(r.rawBytes+p.part*GPS_RAW_PART_BYTES,p.payload,GPS_RAW_PART_BYTES);r.rawMask|=bit;
- if(r.rawMask!=15)return true;
- GpsRawSnapshot s;memcpy(&s,r.rawBytes,sizeof(s));
- if(s.reserved||s.protocol!=2||uint16_t(s.session^s.captureSequence)!=r.rawId){++r.rawMalformed;r.rawPending=false;return false;}
- if(r.rawHaveSequence&&r.rawSession==s.session){
-  const uint32_t delta=s.captureSequence-r.rawSequence;
-  if(delta==0||delta>=0x80000000UL){++r.rawDuplicate;return true;}
-  r.rawMissing+=delta-1;
- }
- r.rawHaveSequence=true;r.rawSession=s.session;r.rawSequence=s.captureSequence;
- ++r.rawCompleted;r.rawLastMs=now;
- if(r.rawCount==16){r.rawHead=uint8_t((r.rawHead+1)%16);--r.rawCount;++r.rawQueueDrops;}
- auto& v=r.rawQueue[(r.rawHead+r.rawCount)%16];v.sample=s;v.completeMs=now;
- v.assemblyMs=uint16_t(now-r.rawStartMs);++r.rawCount;return true;
-}
-}
-
-namespace PositionDebugTransport {
-inline bool accept(const RcProtocol::PositionDebugPacket& packet, uint32_t now,
-                   RadioState& state) {
-    using namespace RcProtocol;
-    if (packet.magic != POSITION_DEBUG_MAGIC ||
-        packet.partIndex >= POSITION_DEBUG_PART_COUNT ||
-        uint32_t(packet.sourceAge10Ms)*10U >= POSITION_DEBUG_TRANSFER_MS)
-        return false;
-    bool expired = !state.positionDebugPendingValid ||
-        uint32_t(now-state.positionDebugPendingStartMs)>=POSITION_DEBUG_TRANSFER_MS;
-    if (!expired && packet.snapshotId != state.positionDebugPendingId) {
-        const uint16_t difference = uint16_t(packet.snapshotId-state.positionDebugPendingId);
-        if (difference == 0U || difference >= 0x8000U) return false;
-        expired = true;
-    }
-    if (expired) {
-        const uint8_t completeMask=uint8_t((1U<<POSITION_DEBUG_PART_COUNT)-1U);
-        if (state.positionDebugPendingValid && state.positionDebugPendingMask &&
-            state.positionDebugPendingMask!=completeMask)
-            ++state.positionDebugIncompleteSnapshots;
-        memset(state.positionDebugPendingBytes, 0, sizeof(state.positionDebugPendingBytes));
-        state.positionDebugPendingId = packet.snapshotId;
-        state.positionDebugPendingMask = 0;
-        state.positionDebugPendingStartMs = now;
-        state.positionDebugPendingValid = true;
-    }
-    const uint8_t bit = uint8_t(1U << packet.partIndex);
-    if (state.positionDebugPendingMask & bit) return true; // never refresh a duplicate
-    ++state.positionDebugPartsReceived;
-    memcpy(state.positionDebugPendingBytes + packet.partIndex*POSITION_DEBUG_PART_BYTES,
-           packet.payload, POSITION_DEBUG_PART_BYTES);
-    state.positionDebugPartReceivedMs[packet.partIndex] = now;
-    state.positionDebugPartAgeMs[packet.partIndex] = uint16_t(packet.sourceAge10Ms)*10U;
-    state.positionDebugPendingMask |= bit;
-    const uint8_t completeMask = uint8_t((1U<<POSITION_DEBUG_PART_COUNT)-1U);
-    if (state.positionDebugPendingMask != completeMask) return true;
-    uint32_t sourceAge = 0;
-    for (uint8_t part=0;part<POSITION_DEBUG_PART_COUNT;++part) {
-        const uint32_t age = state.positionDebugPartAgeMs[part] +
-            uint32_t(now-state.positionDebugPartReceivedMs[part]);
-        if (age > sourceAge) sourceAge = age;
-    }
-    PositionDebugSnapshot snapshot{};
-    memcpy(&snapshot, state.positionDebugPendingBytes, sizeof(snapshot));
-    if (sourceAge>=POSITION_DEBUG_TRANSFER_MS) {
-        ++state.positionDebugExpiredSnapshots;
-        return false;
-    }
-    // Status 7 means the compensated FLOW sample was queued, not that its
-    // Kalman update was accepted. Preserve the separate ATTEMPTED/ACCEPT flags.
-    if (snapshot.tune.magic!=POSITION_TUNE_MAGIC ||
-        snapshot.phase>5 || snapshot.fusionStatus>7 || (snapshot.flags & 0x8000U))
-        return false;
-    // A retransmission of an already committed immutable snapshot cannot
-    // refresh its receipt time, even after a partial-assembly timeout.
-    if (state.positionDebugSnapshotsCompleted &&
-        state.positionDebugSnapshotId==packet.snapshotId &&
-        state.positionDebugTelemetry.capturedMs==snapshot.capturedMs &&
-        state.positionDebugTelemetry.flowSequence==snapshot.flowSequence)
-        return true;
-    state.positionDebugTelemetry = snapshot;
-    state.positionDebugTelemetryValid = true;
-    state.positionDebugSnapshotId = packet.snapshotId;
-    state.positionDebugSourceAgeMs = uint16_t(sourceAge);
-    state.lastPositionDebugTelemetryMs = now;
-    ++state.positionDebugSnapshotsCompleted;
-    // POS1 has no TFT ownership. Keep fallback rows coherent too: its
-    // live freshness still follows the source age of the debug snapshot.
-    state.positionTuneTelemetry = snapshot.tune;
-    state.positionTuneTelemetryValid = true;
-    state.positionTuneFromDebug = true;
-    state.lastPositionTuneTelemetryMs = now;
-    return true;
-}
-}
 
 // Debug transport has no TFT/control ownership. Commit only a complete event.
 namespace AltitudeFusionTransport {
@@ -672,103 +507,15 @@ inline bool acceptHorizontal(const RcProtocol::CompactTelemetryFragment& p,uint3
     }
     b.active=false;return true;
 }
-inline bool acceptEpoch(const RcProtocol::CompactTelemetryFragment& p,uint32_t now,RadioState& r) {
-    using namespace RcProtocol;
-    if(p.magic!=GPS_EPOCH_MAGIC||p.part>=GPS_EPOCH_PARTS||uint32_t(p.age8Ms)*8U>=GPS_EPOCH_FRESH_MS)return false;
-    auto& b=r.epochPending;
-    const bool expired=!b.active||uint32_t(now-b.startMs)>=400U;
-    if(!expired&&p.snapshotId!=b.id&&int16_t(p.snapshotId-b.id)<0)return true;
-    if(expired||p.snapshotId!=b.id) {
-        b=RadioState::CompactStage{};b.active=true;b.id=p.snapshotId;b.startMs=now;
-        b.captureMs=now-uint32_t(p.age8Ms)*8U;
-    }
-    const uint32_t source=now-uint32_t(p.age8Ms)*8U;
-    if(int32_t(source-b.captureMs)<0)b.captureMs=source;
-    memcpy(b.bytes+p.part*COMPACT_PART_BYTES,p.payload,COMPACT_PART_BYTES);b.mask|=uint8_t(1U<<p.part);
-    if(b.mask!=3U)return true;
-    if(uint32_t(now-b.captureMs)>=GPS_EPOCH_FRESH_MS){b.active=false;return false;}
-    GpsEpochTelemetry e{};memcpy(&e,b.bytes,sizeof(e));b.active=false;
-    if((e.measurementMasks&0xE0E0U)||!(e.flags&1U))return false;
-    if(r.gpsEpochValid&&uint32_t(now-r.gpsEpochSampleLocalMs)<GPS_EPOCH_FRESH_MS&&
-       int32_t(e.gpsSequence-r.gpsEpoch.gpsSequence)<=0)return true;
-    r.gpsEpoch=e;r.gpsEpochSampleLocalMs=b.captureMs;r.gpsEpochValid=true;
-    if(r.epochCount==16){r.epochHead=(r.epochHead+1)%16;--r.epochCount;++r.epochQueueDropped;}
-    auto& q=r.epochQueue[(r.epochHead+r.epochCount)%16];q.data=e;q.sampleLocalMs=b.captureMs;++r.epochCount;
-    return true;
-}
-inline void cacheQuality(uint32_t now,RadioState& r) {
-    using namespace RcProtocol;
-    if(!r.gpsExtendedValid||!(r.gpsExtendedTelemetry.flags&GPS_ACCURACY))return;
-    auto& q=r.qualityCache[r.qualityHead];r.qualityHead=(r.qualityHead+1)%16;
-    q.sequence=r.gpsTimeTelemetry.sampleSequence;q.receivedMs=now;
-    q.hAcc=r.gpsExtendedTelemetry.hAccMm;q.vAcc=r.gpsExtendedTelemetry.vAccMm;q.sAcc=r.gpsExtendedTelemetry.sAccMmS;q.valid=true;
-}
 }
 
 // Shared by TFT and UDP so both consumers reject stale/invalid sources.
 namespace TelemetryStatus {
-inline bool gpsTuneFresh(const RadioState& r,uint32_t now) {
-    return r.gpsTuneValid&&uint32_t(now-r.gpsTuneCaptureMs)<RcProtocol::GPS_TUNE_FRESH_MS;
-}
-inline bool gpsDebugFresh(const RadioState& r,uint32_t now) {
-    return r.gpsDebugValid&&uint32_t(now-r.gpsDebugCaptureMs)<RcProtocol::GPS_DEBUG_FRESH_MS;
-}
-inline uint16_t gpsTuneFlags(const RadioState& r,uint32_t now) {
-    if(!gpsTuneFresh(r,now))return 0;
-    uint16_t flags=r.gpsTune.flags;const uint32_t age=now-r.gpsTuneCaptureMs;
-    if(age>=r.gpsTune.xyValidForMs)flags&=uint16_t(~2U);
-    if(age>=r.gpsTune.upValidForMs)flags&=uint16_t(~4U);
-    if(uint32_t(r.gpsTune.fcMs-r.gpsTune.gpsMs)+age>=1500U)flags&=uint16_t(~64U);
-    return flags;
-}
-
-inline uint32_t positionDebugAge(const RadioState& r,uint32_t now) {
-    return uint32_t(r.positionDebugSourceAgeMs)+uint32_t(now-r.lastPositionDebugTelemetryMs);
-}
-inline bool positionDebugAvailable(const RadioState& r,uint32_t now) {
-    return r.positionDebugTelemetryValid &&
-        uint32_t(now-r.lastPositionDebugTelemetryMs)<RcProtocol::POSITION_DEBUG_RETAIN_MS &&
-        positionDebugAge(r,now)<RcProtocol::POSITION_DEBUG_RETAIN_MS;
-}
-inline bool positionDebugFresh(const RadioState& r,uint32_t now) {
-    return positionDebugAvailable(r,now) &&
-        uint32_t(now-r.lastPositionDebugTelemetryMs)<RcProtocol::POSITION_DEBUG_FRESH_MS &&
-        positionDebugAge(r,now)<RcProtocol::POSITION_DEBUG_FRESH_MS;
-}
-inline bool positionTuneFresh(const RadioState& r,uint32_t now) {
-    return r.positionTuneTelemetryValid &&
-        uint32_t(now-r.lastPositionTuneTelemetryMs)<RcProtocol::FAST_TELEMETRY_FRESH_MS &&
-        (!r.positionTuneFromDebug || positionDebugFresh(r,now));
-}
-inline bool gpsDiagnosticFresh(const RadioState& r,uint32_t now) {
-    return r.gpsDiagnosticTelemetryValid &&
-        uint32_t(now-r.lastGpsDiagnosticTelemetryMs)<RcProtocol::GPS_DIAGNOSTIC_FRESH_MS;
-}
-
 inline bool uiFresh(const RadioState& r, uint32_t now) {
     return r.telemetryValid && uint32_t(now-r.lastTelemetryTimeMs)<RcProtocol::FAST_TELEMETRY_FRESH_MS;
 }
 inline bool imuFresh(const RadioState& r, uint32_t now) {
     return r.tuneTelemetryValid && uint32_t(now-r.lastTuneTelemetryTimeMs)<RcProtocol::FAST_TELEMETRY_FRESH_MS;
-}
-// Matched row: UDP fields 1..11/36 and 40..44 share one FC snapshot.
-// MAG/GPS retain their own existing source timestamps for offline alignment.
-inline bool powerFresh(const RadioState& r, uint32_t now) {
-    const uint32_t receiptAge=uint32_t(now-r.lastPowerTelemetryTimeMs);
-    return r.powerTelemetryValid &&
-        receiptAge < RcProtocol::FAST_TELEMETRY_FRESH_MS &&
-        uint32_t(now-r.powerImuReceivedMs) < RcProtocol::FAST_TELEMETRY_FRESH_MS &&
-        uint32_t(r.powerTelemetry.snapshotAgeMs)+receiptAge < RcProtocol::FAST_TELEMETRY_FRESH_MS;
-}
-inline bool currentGood(const RadioState& r, uint32_t now) {
-    const auto& p=r.powerTelemetry;
-    return powerFresh(r,now) && (p.flags & RcProtocol::POWER_CURRENT_VALID) &&
-        !(p.flags & RcProtocol::POWER_ADC_SATURATED) &&
-        uint32_t(p.powerSampleAgeMs)+uint32_t(p.snapshotAgeMs)+
-            uint32_t(now-r.lastPowerTelemetryTimeMs) < RcProtocol::POWER_SAMPLE_FRESH_MS;
-}
-inline bool motorsGood(const RadioState& r, uint32_t now) {
-    return powerFresh(r,now) && (r.powerTelemetry.flags & RcProtocol::POWER_MOTORS_VALID);
 }
 inline bool gpsFresh(const RadioState& r, uint32_t now) {
     return r.gpsTelemetryValid && uint32_t(now-r.lastGpsTelemetryTimeMs)<RcProtocol::GPS_TELEMETRY_FRESH_MS;
@@ -791,18 +538,6 @@ inline uint16_t gpsExtendedFlags(const RadioState& r,uint32_t now) {
     if (!(f & RcProtocol::GPS_SPEED)) ef &= uint16_t(~RcProtocol::GPS_NED_VELOCITY);
     if (!(f & RcProtocol::GPS_POSITION)) ef &= uint16_t(~RcProtocol::GPS_ACCURACY);
     return ef;
-}
-inline bool magFresh(const RadioState& r, uint32_t now) {
-    return r.magTelemetryValid && uint32_t(now-r.lastMagTelemetryTimeMs)<RcProtocol::FAST_TELEMETRY_FRESH_MS;
-}
-inline uint32_t magAge(const RadioState& r, uint32_t now) {
-    return uint32_t(r.magTelemetry.sampleAgeMs)+uint32_t(now-r.lastMagTelemetryTimeMs);
-}
-inline bool magGood(const RadioState& r, uint32_t now) {
-    const auto flags=r.magTelemetry.flags;
-    return magFresh(r,now) && (flags & RcProtocol::MAG_SAMPLE_VALID) &&
-        (flags & RcProtocol::MAG_HEALTHY) && !(flags & RcProtocol::MAG_OVERFLOW) &&
-        magAge(r,now)<RcProtocol::MAG_SAMPLE_FRESH_MS;
 }
 inline bool motionFresh(const RadioState& r,uint32_t now) {
     return r.motionValid&&uint32_t(now-r.motionReceivedMs)<RcProtocol::MOTION_FRESH_MS;

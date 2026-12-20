@@ -7,6 +7,7 @@
 #include <math.h>
 #include <Preferences.h>
 #include <string.h>
+#include <atomic>
 
 namespace
 {
@@ -15,8 +16,16 @@ namespace
     constexpr uint32_t UDP_SEND_INTERVAL_MS = 20;
     constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
     constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 5000;
+    constexpr uint32_t WIFI_DRIVER_TRANSITION_TIMEOUT_MS = 2000;
     const uint16_t localPort = TelemetryNetworkConfig::UDP_PORT;
 
+    enum class WifiPhase : uint8_t { Idle, Stopping, Starting, Connecting };
+    WifiPhase wifiPhase = WifiPhase::Idle;
+    uint32_t phaseStartedMs = 0;
+    // WiFi callbacks run on Arduino's event task. Only these flags cross tasks;
+    // the connection state machine and all driver calls stay in loop().
+    std::atomic<bool> stationStopped{true};
+    std::atomic<bool> stationStarted{false};
     int8_t selectedProfile = -1;
     WifiState connectionState = WifiState::Off;
     bool connectedBefore = false;
@@ -87,14 +96,25 @@ namespace
             static_cast<uint32_t>(WiFi.localIP()) != 0;
     }
 
+    void failWifiConnection()
+    {
+        stopUdp();
+        wifiPhase = WifiPhase::Idle;
+        connectionState = WifiState::Failed;
+        // Best-effort cancellation. The next attempt checks mode(OFF) again.
+        WiFi.mode(WIFI_OFF);
+        retryStartedMs = millis();
+    }
+
     void beginWifiConnection()
     {
         stopUdp();
-        WiFi.disconnect(false, false);
         connectionState = connectedBefore ? WifiState::Reconnecting : WifiState::Connecting;
-        attemptStartedMs = millis();
-        const auto& profile = TelemetryNetworkConfig::networks[selectedProfile];
-        WiFi.begin(profile.ssid, profile.password);
+        wifiPhase = WifiPhase::Stopping;
+        phaseStartedMs = millis();
+        // STA_STOP clears the previous attempt's asynchronous status. Do not
+        // start a new station until that event has been processed by Arduino.
+        if (!WiFi.mode(WIFI_OFF)) failWifiConnection();
     }
 
     void ensureWifiConnected()
@@ -102,8 +122,55 @@ namespace
         // No WiFi.begin(), retries, or UDP setup before a touchscreen selection.
         if (selectedProfile < 0) return;
         const uint32_t now = millis();
+        if (connectionState == WifiState::Failed)
+        {
+            if (uint32_t(now - retryStartedMs) >= WIFI_RETRY_INTERVAL_MS)
+                beginWifiConnection();
+            return;
+        }
+        if (wifiPhase == WifiPhase::Stopping)
+        {
+            if (!stationStopped.load() || WiFi.status() != WL_NO_SHIELD)
+            {
+                if (uint32_t(now - phaseStartedMs) >= WIFI_DRIVER_TRANSITION_TIMEOUT_MS)
+                    failWifiConnection();
+                return;
+            }
+            stationStopped.store(false);
+            stationStarted.store(false);
+            if (!WiFi.mode(WIFI_STA))
+            {
+                // A failed start may not generate STA_STOP at all.
+                if (WiFi.getMode() == WIFI_OFF) stationStopped.store(true);
+                failWifiConnection();
+                return;
+            }
+            WiFi.setAutoReconnect(false);
+            wifiPhase = WifiPhase::Starting;
+            phaseStartedMs = millis();
+            return;
+        }
+        if (wifiPhase == WifiPhase::Starting)
+        {
+            // STA_START sets WL_DISCONNECTED. Waiting here also prevents a
+            // late STA_STOP from overwriting the new connection's status.
+            if (!stationStarted.load() || WiFi.status() != WL_DISCONNECTED)
+            {
+                if (uint32_t(now - phaseStartedMs) >= WIFI_DRIVER_TRANSITION_TIMEOUT_MS)
+                    failWifiConnection();
+                return;
+            }
+            if (!WiFi.setSleep(false)) { failWifiConnection(); return; }
+            const auto& profile = TelemetryNetworkConfig::networks[selectedProfile];
+            attemptStartedMs = millis();
+            wifiPhase = WifiPhase::Connecting;
+            if (WiFi.begin(profile.ssid, profile.password) == WL_CONNECT_FAILED)
+                failWifiConnection();
+            return;
+        }
         if (stationConnected())
         {
+            wifiPhase = WifiPhase::Idle;
             if (connectionState != WifiState::Connected)
             {
                 connectionState = WifiState::Connected;
@@ -121,20 +188,12 @@ namespace
             beginWifiConnection();
             return;
         }
-        if (connectionState == WifiState::Failed)
-        {
-            if (uint32_t(now - retryStartedMs) >= WIFI_RETRY_INTERVAL_MS)
-                beginWifiConnection();
-            return;
-        }
-        const wl_status_t status = WiFi.status();
-        if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL ||
+        // Polling errors do not identify an attempt; Arduino can also retry
+        // its first failure internally. Give this attempt its full deadline
+        // instead of cancelling it because an earlier error is still visible.
+        if (wifiPhase == WifiPhase::Connecting &&
             uint32_t(now - attemptStartedMs) >= WIFI_CONNECT_TIMEOUT_MS)
-        {
-            connectionState = WifiState::Failed;
-            retryStartedMs = now;
-            WiFi.disconnect(false, false);
-        }
+            failWifiConnection();
     }
 }
 
@@ -143,9 +202,26 @@ void TelemetryUdp::begin()
     stopUdp();
     selectedProfile = -1;
     connectionState = WifiState::Off;
+    wifiPhase = WifiPhase::Idle;
+    phaseStartedMs = 0;
     connectedBefore = false;
     connectionSerial = 0;
     lastUdpSendMs = 0;
+    static bool eventsRegistered = false;
+    if (!eventsRegistered)
+    {
+        WiFi.onEvent([](WiFiEvent_t event)
+        {
+            if (event == ARDUINO_EVENT_WIFI_STA_START)
+                stationStarted.store(true);
+            else if (event == ARDUINO_EVENT_WIFI_STA_STOP)
+            {
+                stationStarted.store(false);
+                stationStopped.store(true);
+            }
+        });
+        eventsRegistered = true;
+    }
     WiFi.persistent(false);
     WiFi.setAutoReconnect(false);
     // Turn the radio off, including any credentials left by an older firmware.
@@ -154,17 +230,23 @@ void TelemetryUdp::begin()
     loadComputerAddresses();
 }
 
+bool TelemetryUdp::turnOff()
+{
+    stopUdp();
+    selectedProfile=-1;
+    connectedBefore=false;
+    wifiPhase=WifiPhase::Idle;
+    const bool off=WiFi.mode(WIFI_OFF);
+    connectionState=off ? WifiState::Off : WifiState::Failed;
+    return off;
+}
+
 bool TelemetryUdp::connectNetwork(uint8_t index)
 {
     if (index >= networkCount()) return false;
-    if (selectedProfile == static_cast<int8_t>(index) &&
-        (isConnected() || connectionState == WifiState::Connecting ||
-         connectionState == WifiState::Reconnecting)) return true;
+    if (selectedProfile == static_cast<int8_t>(index) && isConnected()) return true;
+    if (selectedProfile != static_cast<int8_t>(index)) connectedBefore = false;
     selectedProfile = static_cast<int8_t>(index);
-    connectedBefore = false;
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(false);
-    WiFi.setSleep(false);
     beginWifiConnection();
     return true;
 }
@@ -213,7 +295,6 @@ String TelemetryUdp::localAddress()
     return isConnected() ? WiFi.localIP().toString() : String("--");
 }
 uint32_t TelemetryUdp::connectionGeneration() { return connectionSerial; }
-
 
 // ALT11 + marked PFD2/PGR2 height-health revision 5 + atomic AFD2.
 // Fields 1..11 retain their order. Missing/stale values stay NaN.

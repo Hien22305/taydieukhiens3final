@@ -14,9 +14,6 @@ namespace
     using TelemetryUdp::WifiState;
     WiFiUDP udp;
     constexpr uint32_t UDP_SEND_INTERVAL_MS = 20;
-    // This file is the controller-side tune profile selector. Set false for
-    // the existing POS 120-field output, paired with the FC RadioLink profile.
-    constexpr bool WIND_TUNE_OUTPUT = true;
     constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
     constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 5000;
     constexpr uint32_t WIFI_DRIVER_TRANSITION_TIMEOUT_MS = 2000;
@@ -233,6 +230,17 @@ void TelemetryUdp::begin()
     loadComputerAddresses();
 }
 
+bool TelemetryUdp::turnOff()
+{
+    stopUdp();
+    selectedProfile=-1;
+    connectedBefore=false;
+    wifiPhase=WifiPhase::Idle;
+    const bool off=WiFi.mode(WIFI_OFF);
+    connectionState=off ? WifiState::Off : WifiState::Failed;
+    return off;
+}
+
 bool TelemetryUdp::connectNetwork(uint8_t index)
 {
     if (index >= networkCount()) return false;
@@ -288,142 +296,52 @@ String TelemetryUdp::localAddress()
 }
 uint32_t TelemetryUdp::connectionGeneration() { return connectionSerial; }
 
+// Wind tune v1 (33 fields): fast frame + piggybacked slow diagnostics.
 void TelemetryUdp::update(RadioState& r){
     ensureWifiConnected();const uint32_t now=millis();
-    static uint32_t rateMs=0,rateCount=0;
-    static float exchangeHz=0;static bool rateValid=false;
-    const uint32_t exchanges=r.txOkCount+r.txFailCount;
-    if(!rateMs){rateMs=now;rateCount=exchanges;}
-    if(uint32_t(now-rateMs)>=1000U){
-        exchangeHz=float(uint32_t(exchanges-rateCount))*1000.0f/uint32_t(now-rateMs);
-        rateCount=exchanges;rateMs=now;rateValid=true;
-    }
     if(!isConnected()||!udpStarted||uint32_t(now-lastUdpSendMs)<UDP_SEND_INTERVAL_MS)return;
-    using namespace RcProtocol;
-    if(WIND_TUNE_OUTPUT){
-        const auto& f=r.windFast;const auto& d=r.windDiag;
-        const bool fast=r.windFastValid&&uint32_t(now-r.windFastLocalMs)<WindTune::FRESH_MS;
-        const bool diag=r.windDiagValid&&uint32_t(now-r.windDiagLocalMs)<WindTune::DIAG_FRESH_MS;
-        static bool sentWind=false,lastWindValid=false;
-        static uint32_t lastWindSample=0,lastWindHeartbeat=0;
-        // Emit at each new complete fast frame; slow diagnostics piggyback.
-        // No rows are manufactured merely because a sensor age increased.
-        if(!forceUdpSend&&sentWind&&fast==lastWindValid&&(!fast||f.sampleUs==lastWindSample)&&
-           uint32_t(now-lastWindHeartbeat)<1000U)return;
-        char frame[768];size_t used=2;frame[0]='/';frame[1]='*';bool overflow=false,first=true;
-        unsigned fields=0;
-        const auto out=[&](double v,uint8_t precision=3){
-            ++fields;if(overflow)return;
-            const int n=isfinite(v)?snprintf(frame+used,sizeof(frame)-used,"%s%.*f",first?"":",",precision,v):
-                snprintf(frame+used,sizeof(frame)-used,"%snan",first?"":",");
-            if(n<0||size_t(n)>=sizeof(frame)-used){overflow=true;return;}
-            used+=size_t(n);first=false;
-        };
-        const auto si=[](int16_t x,double scale)->double{return x==INT16_MIN?NAN:x*scale;};
-        const auto ui=[](uint16_t x,double scale)->double{return x==UINT16_MAX?NAN:x*scale;};
-        out(fast?double(f.sampleUs):NAN,0);out(fast?f.baroHeightM:NAN,4);
-        out(fast?double(f.sequence):NAN,0);out(fast?double(f.flags):NAN,0);
-        for(auto v:f.groundVelocityBodyMmS)out(fast?si(v,.001):NAN);
-        for(auto v:f.specificForceMmSS)out(fast?si(v,.001):NAN);
-        out(fast?ui(f.rangeVerticalMm,.001):NAN);
-        out(fast?ui(f.baroAge100Us,.1):NAN,1);out(fast?ui(f.rangeAge100Us,.1):NAN,1);
-        out(fast?ui(f.velocityAge100Us,.1):NAN,1);
-        for(auto v:f.accelBiasMmSS)out(fast?si(v,.001):NAN);
-        for(auto v:f.windWorldMmS)out(fast?si(v,.001):NAN);
-        for(auto v:f.eulerCd)out(fast?si(v,.01):NAN,2);
-        out(fast?ui(f.gyroNormMilliRadS,.001):NAN);out(fast?ui(f.airDensityMilliKgM3,.001):NAN);
-        out(diag?double(d.sampleUs):NAN,0);
-        for(float v:d.windVariance)out(diag?v:NAN,6);
-        for(auto v:d.innovationMmSS)out(diag?si(v,.001):NAN);
-        for(auto v:d.testRatioMilli)out(diag?ui(v,.001):NAN);
-        out(diag?ui(d.sAccMmS,.001):NAN);out(diag?ui(d.maxUpdateUs,1):NAN,0);
-        out(diag?ui(d.imuWindowUs,1):NAN,0);out(diag?double(d.session):NAN,0);
-        if(overflow||fields!=WindTune::FIELD_COUNT||used+3>sizeof(frame))return;
-        frame[used++]='*';frame[used++]='/';frame[used++]='\n';
-        if(!udp.beginPacket(computerAddress(static_cast<uint8_t>(selectedProfile)),localPort))return;
-        const bool complete=udp.write(reinterpret_cast<const uint8_t*>(frame),used)==used;
-        if(udp.endPacket()==1&&complete){forceUdpSend=false;lastUdpSendMs=now;
-            sentWind=true;lastWindValid=fast;lastWindSample=f.sampleUs;lastWindHeartbeat=now;}
-        return;
-    }
-    const bool fast=r.posFusionFastValid&&uint32_t(now-r.posFusionFastLocalMs)<400;
-    const bool gps=r.posFusionGpsValid&&uint32_t(now-r.posFusionGpsLocalMs)<1600;
-    const bool diag=r.posFusionDiagValid&&uint32_t(now-r.posFusionDiagLocalMs)<1200;
-    const bool applied=r.posFusionAppliedValid&&uint32_t(now-r.posFusionAppliedLocalMs)<5000;
-    const auto& f=r.posFusionFast;const auto& g=r.posFusionGps;const auto& d=r.posFusionDiag;const auto& t=r.posFusionApplied;
-    const auto& c=r.posGpsCoordinates;
-    const auto& w=r.posWaitDebug;
-    const bool dbg=r.posWaitDebugValid&&uint32_t(now-r.posWaitDebugLocalMs)<PosWaitDebug::FRESH_MS&&
-        (!fast||w.session==f.session);
-    const bool event=dbg&&w.eventSequence;
-    const bool gpsDiagnostics=r.posGpsCoordinatesValid&&c.reserved[0]==1&&
-        uint32_t(now-r.posGpsDiagnosticsLocalMs)<1600;
-    const bool coordinates=gps&&r.posGpsCoordinatesValid&&uint32_t(now-r.posGpsCoordinatesLocalMs)<1600&&
-        c.gps.sequence==g.sequence&&c.gps.sampleMs==g.sampleMs&&(!fast||c.session==f.session);
-    static bool sent=false;static uint32_t lastFast=0,lastGps=0,lastDiag=0,lastRevision=0,lastHeartbeat=0;
-    static uint32_t lastGpsDiagnostic=0;
-    static uint32_t lastDebugSequence=0;
-    static uint8_t lastValid=0;
-    const uint8_t valid=(fast?1:0)|(gps?2:0)|(diag?4:0)|(applied?8:0)|(dbg?16:0);
-    if(!forceUdpSend&&sent&&valid==lastValid&&(!gpsDiagnostics||c.fcMs==lastGpsDiagnostic)&&(!fast||f.fcMs==lastFast)&&(!gps||g.sequence==lastGps)&&
-       (!diag||d.fcMs==lastDiag)&&(!dbg||w.sequence==lastDebugSequence)&&(!applied||t.revision==lastRevision)&&uint32_t(now-lastHeartbeat)<1000)return;
-    char frame[1400];size_t used=2;frame[0]='/';frame[1]='*';bool overflow=false;
-    bool first=true;
+    const auto& f=r.windFast;const auto& d=r.windDiag;
+    const bool fast=r.windFastValid&&uint32_t(now-r.windFastLocalMs)<WindTune::FRESH_MS;
+    const bool diag=r.windDiagValid&&uint32_t(now-r.windDiagLocalMs)<WindTune::DIAG_FRESH_MS;
+    static bool sentWind=false,lastWindValid=false;
+    static uint32_t lastWindSample=0,lastWindHeartbeat=0;
+    // Emit at each new complete fast frame; slow diagnostics piggyback.
+    // No rows are manufactured merely because a sensor age increased.
+    if(!forceUdpSend&&sentWind&&fast==lastWindValid&&(!fast||f.sampleUs==lastWindSample)&&
+       uint32_t(now-lastWindHeartbeat)<1000U)return;
+    lastUdpSendMs=now; // Bound failed send attempts too.
+    char frame[768];size_t used=2;frame[0]='/';frame[1]='*';bool overflow=false,first=true;
+    unsigned fields=0;
     const auto out=[&](double v,uint8_t precision=3){
-        if(overflow)return;
+        ++fields;if(overflow)return;
         const int n=isfinite(v)?snprintf(frame+used,sizeof(frame)-used,"%s%.*f",first?"":",",precision,v):
             snprintf(frame+used,sizeof(frame)-used,"%snan",first?"":",");
         if(n<0||size_t(n)>=sizeof(frame)-used){overflow=true;return;}
         used+=size_t(n);first=false;
     };
-    const auto i16=[](int16_t x,double scale)->double{return x==INT16_MIN?NAN:x*scale;};
-    const auto i8=[](int8_t x,double scale)->double{return x==INT8_MIN?NAN:x*scale;};
-    const auto u8=[](uint8_t x,double scale)->double{return x==255?NAN:x*scale;};
-    const auto u16=[](uint16_t x,double scale)->double{return x==UINT16_MAX?NAN:x*scale;};
-    const auto i32=[](int32_t x,double scale)->double{return x==INT32_MIN?NAN:x*scale;};
-    out(fast?double(f.fcMs):NAN,0);out(gps?double(g.sampleMs):NAN,0);out(gps?double(g.sequence):NAN,0);
-    out(fast?double(f.flags):NAN,0);out(fast?double(f.phaseReasons&4095U):NAN,0);
-    out(fast?double(f.phaseReasons>>13):NAN,0);out(fast?double((f.phaseReasons>>12)&1):NAN,0);
-    out(fast?double((f.flags&2048U)!=0):NAN,0); // 1..8 clocks, flags, phase, requested/active
-    out(fast?i16(f.altitudeCm,.01):NAN);out(fast?i16(f.verticalVelocityCms10,.001):NAN);
-    for(auto v:f.positionCm)out(fast?i16(v,.01):NAN);
-    for(auto v:f.velocityCms10)out(fast?i16(v,.001):NAN);
-    for(auto v:f.targetPositionCm)out(fast?i16(v,.01):NAN);
-    for(auto v:f.targetVelocityCms10)out(fast?i16(v,.001):NAN); // 9..18 SI, actual PID speed setpoint
-    for(auto v:f.commandedHalfDeg)out(fast?i8(v,.5):NAN,2);
-    for(auto v:f.actualHalfDeg)out(fast?i8(v,.5):NAN,2);
-    out(fast?i16(f.yawRateDps10,.1):NAN,2);out(fast?u16(f.headingCd,.01):NAN,2); // 19..24
-    for(auto v:f.mtfVelocityCms)out(fast?i16(v,.01):NAN);
-    for(auto v:g.positionCm)out(gps?i32(v,.01):NAN);
-    for(auto v:g.velocityCms10)out(gps?i16(v,.001):NAN);
-    out(gps?u16(g.hAccCm,.01):NAN);out(gps?u16(g.sAccCms10,.001):NAN);
-    out(gps?double(g.fixType):NAN,0);out(gps?double(g.satellites):NAN,0); // 25..34 raw observations in same XY frame
-    out(fast?double(f.flowQuality):NAN,0);out(fast?u8(f.flowAge10Ms,10):NAN,0);
-    out(fast?u8(f.gpsAge10Ms,10):NAN,0);out(diag?u8(d.positionSigmaDm,.1):NAN);
-    out(fast?u8(f.velocitySigmaCms,.01):NAN);
-    out(diag?u8(d.gpsPosRatio100,.01):NAN);out(diag?u8(d.gpsVelRatio100,.01):NAN);out(diag?u8(d.flowRatio100,.01):NAN);
-    for(auto v:d.accelBiasCms2)out(diag?i16(v,.01):NAN);
-    for(auto v:d.imuAccelCms2)out(diag?i16(v,.01):NAN);
-    out(diag?u16(d.trackingVelocityCms,.01):NAN);out(diag?u16(d.trackingPositionCm,.01):NAN);
-    out(diag?u16(d.headingAgeMs,1):NAN,0);out(diag?u8(d.gpsPositionAge10Ms,10):NAN,0); // 35..50
-    out(fast?double(f.session):NAN,0);out(fast?double(uint32_t(now-r.posFusionFastLocalMs)):NAN,0);
-    out(gps?double(uint32_t(now-r.posFusionGpsLocalMs)):NAN,0);
-    out(diag?double(uint32_t(now-r.posFusionDiagLocalMs)):NAN,0);
-    out(diag?double(d.maxUpdateUs):NAN,0);out(diag?double(d.dropped):NAN,0);
-    out(coordinates?double(c.latE7)*1e-7:NAN,7);out(coordinates?double(c.lonE7)*1e-7:NAN,7);
-    out(coordinates?i32(c.northCm,.01):NAN);out(coordinates?i32(c.eastCm,.01):NAN);
-    out(gpsDiagnostics?double(c.gpsEpochIntervalMs):NAN,0);out(gpsDiagnostics?double(c.waitEventWord):NAN,0);
-    out(applied?double(t.revision):NAN,0);out(applied?double(uint32_t(now-r.posFusionAppliedLocalMs)):NAN,0);
-    for(auto v:f.pilotVelocityCms)out(fast?i8(v,.01):NAN);
-    out(gps?double(g.accepted):NAN,0);out(diag?double(d.flowAcquireCount):NAN,0); // 51..68
-#define POS_WAIT_FIELD(name,units,value,precision) out(value,precision);
-#include "PosWaitUdpFields.inc"
-#undef POS_WAIT_FIELD
-    if(overflow||used+3>sizeof(frame))return;
+    const auto si=[](int16_t x,double scale)->double{return x==INT16_MIN?NAN:x*scale;};
+    const auto ui=[](uint16_t x,double scale)->double{return x==UINT16_MAX?NAN:x*scale;};
+    out(fast?double(f.sampleUs):NAN,0);out(fast?f.baroHeightM:NAN,4);
+    out(fast?double(f.sequence):NAN,0);out(fast?double(f.flags):NAN,0);
+    for(auto v:f.groundVelocityBodyMmS)out(fast?si(v,.001):NAN);
+    for(auto v:f.specificForceMmSS)out(fast?si(v,.001):NAN);
+    out(fast?ui(f.rangeVerticalMm,.001):NAN);
+    out(fast?ui(f.baroAge100Us,.1):NAN,1);out(fast?ui(f.rangeAge100Us,.1):NAN,1);
+    out(fast?ui(f.velocityAge100Us,.1):NAN,1);
+    for(auto v:f.accelBiasMmSS)out(fast?si(v,.001):NAN);
+    for(auto v:f.windWorldMmS)out(fast?si(v,.001):NAN);
+    for(auto v:f.eulerCd)out(fast?si(v,.01):NAN,2);
+    out(fast?ui(f.gyroNormMilliRadS,.001):NAN);out(fast?ui(f.airDensityMilliKgM3,.001):NAN);
+    out(diag?double(d.sampleUs):NAN,0);
+    for(float v:d.windVariance)out(diag?v:NAN,6);
+    for(auto v:d.innovationMmSS)out(diag?si(v,.001):NAN);
+    for(auto v:d.testRatioMilli)out(diag?ui(v,.001):NAN);
+    out(diag?ui(d.sAccMmS,.001):NAN);out(diag?ui(d.maxUpdateUs,1):NAN,0);
+    out(diag?ui(d.imuWindowUs,1):NAN,0);out(diag?double(d.session):NAN,0);
+    if(overflow||fields!=WindTune::FIELD_COUNT||used+3>sizeof(frame))return;
     frame[used++]='*';frame[used++]='/';frame[used++]='\n';
     if(!udp.beginPacket(computerAddress(static_cast<uint8_t>(selectedProfile)),localPort))return;
     const bool complete=udp.write(reinterpret_cast<const uint8_t*>(frame),used)==used;
-    if(udp.endPacket()==1&&complete){forceUdpSend=false;lastUdpSendMs=lastHeartbeat=now;sent=true;lastValid=valid;
-        lastDebugSequence=dbg?w.sequence:0;
-        lastGpsDiagnostic=gpsDiagnostics?c.fcMs:0;lastFast=fast?f.fcMs:0;lastGps=gps?g.sequence:0;lastDiag=diag?d.fcMs:0;lastRevision=applied?t.revision:0;}
+    if(udp.endPacket()==1&&complete){forceUdpSend=false;
+        sentWind=true;lastWindValid=fast;lastWindSample=f.sampleUs;lastWindHeartbeat=now;}
 }
