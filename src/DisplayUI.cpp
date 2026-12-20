@@ -257,7 +257,8 @@ namespace
     // CÁC HÀM VẼ GIAO DIỆN CHÍNH CŨ GIỮ NGUYÊN
     // ========================================================
     // Display age only. Radio/control validity and UDP retain their own deadlines.
-    constexpr uint32_t DISPLAY_WARN_MS=800, DISPLAY_HOLD_MS=1600;
+    constexpr uint32_t DISPLAY_WARN_MS=1000, DISPLAY_HOLD_MS=3000;
+    constexpr uint32_t DL_WARN_MS=1000, DL_HOLD_MS=2500;
     struct PercentDisplay {
         uint8_t value=255;
         uint32_t changed=0;
@@ -632,11 +633,11 @@ void DisplayUI::update(ControllerState& state)
     // The RC report validity bit expires in the transport at 1 s. A complete
     // measurement window remains available for the yellow display interval.
     const bool rcSeen=r.rcReport.magic && r.rcReport.spanMs && rcAge<DISPLAY_HOLD_MS;
-    const bool dlSeen=r.linkStatsValid && r.downReceived && dlAge<600U;
+    const bool dlSeen=r.linkStatsValid && r.downReceived && dlAge<DL_HOLD_MS;
     up.update(r.linkQualityPercent,rcSeen,rcAge>=DISPLAY_WARN_MS,now);
-    down.update(r.downPercent,dlSeen,dlAge>=300U,now);
+    down.update(r.downPercent,dlSeen,dlAge>=DL_WARN_MS,now);
     drawLinkIndicator(up.value,down.value,rcSeen && rcAge>=DISPLAY_WARN_MS,
-                      dlSeen && dlAge>=300U,paused,r.driverFault,redraw);
+                      dlSeen && dlAge>=DL_WARN_MS,paused,r.driverFault,redraw);
     previousPaused=paused;
     previousFault=r.driverFault;
     // SAT/FIX belongs to the frequent UIT4 status snapshot. Native GPS
