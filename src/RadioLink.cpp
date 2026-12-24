@@ -319,7 +319,7 @@ bool RadioLink::begin(RadioState& state)
         state.initialized=false;
         return false;
     }
-    radio.setPALevel(RF24_PA_MAX);
+    radio.setPALevel(RF24_PA_MIN);
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(false);
     radio.setRetries(0,0);
@@ -335,7 +335,7 @@ bool RadioLink::begin(RadioState& state)
     state.lastSendOk = false;
     state.linkActive = false;
     state.linkStatsValid=false;
-    state.radioPowerLevel=3;
+    state.radioPowerLevel=0;
     state.rxDeadline=state.rxPending=state.rxRecovered=state.rxPollGapUs=state.rxAfterTx=0;
     state.downSlots=state.downReceived=state.downMissed=state.downMaxGapMs=0;
     state.lastPayloadMs=state.downHz=state.downPercent=0;

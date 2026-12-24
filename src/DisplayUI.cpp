@@ -271,11 +271,12 @@ namespace
         }
     };
     void drawLinkIndicator(uint8_t up,uint8_t down,bool upOld,bool downOld,
-                           bool paused,bool fault,bool redraw)
+                           bool paused,bool fault,uint8_t powerLevel,bool redraw)
     {
         static uint32_t last=0;
+        const uint8_t pwr=powerLevel<=3?powerLevel:3;
         const uint32_t key=up|(uint32_t(down)<<8)|(upOld<<16)|(downOld<<17)|
-            (paused<<18)|(fault<<19);
+            (paused<<18)|(fault<<19)|(uint32_t(pwr)<<20);
         if(!redraw && key==last)return;
         last=key;
         tft.fillRect(88,1,120,10,ST77XX_BLACK);
@@ -292,10 +293,11 @@ namespace
                 pct>=95?ST77XX_GREEN:pct>=70?ST77XX_YELLOW:ST77XX_RED,ST77XX_BLACK);
             drawCenteredText(text,x,2,48,1);
         };
+        static const char* const POWER_LABELS[4]={"MI","LO","HI","MA"};
         field(88,"RC",up,upOld);
         field(136,"DL",down,downOld);
         tft.setTextColor(ST77XX_WHITE,ST77XX_BLACK);
-        drawCenteredText("MA",184,2,24,1);
+        drawCenteredText(POWER_LABELS[pwr],184,2,24,1);
     }
 
     void drawBatteryStatus(uint8_t percent, float voltage)
@@ -661,7 +663,7 @@ void DisplayUI::update(ControllerState& state)
     up.update(r.linkQualityPercent,rcSeen,rcAge>=DISPLAY_WARN_MS,now);
     down.update(r.downPercent,dlSeen,dlAge>=DL_WARN_MS,now);
     drawLinkIndicator(up.value,down.value,rcSeen && rcAge>=DISPLAY_WARN_MS,
-                      dlSeen && dlAge>=DL_WARN_MS,paused,r.driverFault,redraw);
+                      dlSeen && dlAge>=DL_WARN_MS,paused,r.driverFault,r.radioPowerLevel,redraw);
     previousPaused=paused;
     previousFault=r.driverFault;
     // SAT/FIX belongs to the frequent UIT4 status snapshot.
