@@ -1,7 +1,6 @@
 #include <Arduino.h>
 
-#include "Pins.h"
-#include "AppConfig.h"
+#include "TxConfig.h"
 #include "Gimbal.h"
 
 namespace

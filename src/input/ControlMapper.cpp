@@ -1,6 +1,6 @@
 #include <Arduino.h>
 
-#include "AppConfig.h"
+#include "TxConfig.h"
 #include "ControlMapper.h"
 
 namespace

@@ -2,7 +2,7 @@
 #include <WiFi.h>
 
 #include "TelemetryUdp.h"
-#include "TelemetryNetworkConfig.h"
+#include "TxConfig.h"
 #include <atomic>
 
 namespace

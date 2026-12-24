@@ -4,8 +4,7 @@
 #include <math.h>
 #include <string.h>
 
-#include "Pins.h"
-#include "AppConfig.h"
+#include "TxConfig.h"
 #include "RcProtocol.h"
 #include "RadioLink.h"
 

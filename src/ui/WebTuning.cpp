@@ -6,7 +6,7 @@
 #include <stdlib.h>
 
 #include "WebTuning.h"
-#include "Pins.h"
+#include "TxConfig.h"
 #include "TelemetryUdp.h"
 
 namespace

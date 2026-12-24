@@ -5,7 +5,7 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
-#include "AppConfig.h"
+#include "TxConfig.h"
 #include "ControllerState.h"
 #include "ControllerInputs.h"
 #include "Gimbal.h"

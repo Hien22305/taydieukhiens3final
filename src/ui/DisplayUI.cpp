@@ -7,7 +7,7 @@
 #include <Adafruit_ST7789.h>
 #include <XPT2046_Touchscreen.h> // 🔥 BỔ SUNG THƯ VIỆN CẢM ỨNG
 
-#include "Pins.h"
+#include "TxConfig.h"
 #include "DisplayUI.h"
 #include "TelemetryUdp.h"
 #include "WebTuning.h"           // 🔥 BỔ SUNG ĐỂ GỌI HÀM LƯU FLASH
