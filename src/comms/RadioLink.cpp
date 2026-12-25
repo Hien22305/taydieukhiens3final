@@ -23,7 +23,83 @@ namespace
     } tx;
     constexpr uint32_t TX_WATCHDOG_US=2300;
     constexpr uint32_t LINK_LOST_TIMEOUT_MS=300;
-    uint32_t windowMs=0, windowSlots=0, windowRx=0;
+    // Four completed 500 ms buckets = 2 s sliding window (~100 DL slots at 50 Hz => 1%/packet).
+    struct DlCheckpoint {
+        uint32_t ms, slots, rx;
+    } dlHistory[5]{};
+    uint8_t dlHead=0, dlCount=0;
+
+    const rf24_pa_dbm_e PA_LEVELS[4]={RF24_PA_MIN,RF24_PA_LOW,RF24_PA_HIGH,RF24_PA_MAX};
+    uint8_t targetPowerLevel=1U, appliedPowerLevel=1U;
+    uint8_t recentDlPercent=100U;
+    bool recentDlValid=false;
+    uint32_t bootMs=0, lastPaEvalMs=0, lastStepUpMs=0;
+    uint8_t goodHalfSeconds=0;
+    bool seenLink=false;
+
+    // Must only be called while !tx.active && !tx.listening (CE == LOW, Standby-I).
+    void syncHardwarePower(RadioState& state)
+    {
+        if(appliedPowerLevel!=targetPowerLevel){
+            radio.setPALevel(PA_LEVELS[targetPowerLevel]);
+            appliedPowerLevel=targetPowerLevel;
+        }
+        state.radioPowerLevel=appliedPowerLevel;
+    }
+
+    void evaluateAdaptivePower(uint32_t now,const ControllerInputState& inputs,RadioState& state)
+    {
+        if(state.linkActive)seenLink=true;
+
+        // Fast attack: immediate jump to PA_MAX (3) on link loss, 500 ms startup search, or severe 500 ms drop.
+        const bool lostOrSearching=!state.linkActive && (seenLink || uint32_t(now-bootMs)>=500U);
+        const bool settledAfterStep=uint32_t(now-lastStepUpMs)>=500U;
+        const bool severeDl=state.linkActive && settledAfterStep && recentDlValid && recentDlPercent<50U;
+        const bool severeRc=state.linkActive && settledAfterStep &&
+                            state.rcKnown(now) && state.linkQualityPercent<75U;
+        if(lostOrSearching || severeDl || severeRc){
+            if(targetPowerLevel<3U){
+                targetPowerLevel=3U;
+                lastStepUpMs=now;
+            }
+            lastPaEvalMs=now;
+            goodHalfSeconds=0;
+            return;
+        }
+
+        if(uint32_t(now-lastPaEvalMs)<500U)return;
+        lastPaEvalMs=now;
+
+        const bool weakDl=recentDlValid && recentDlPercent<80U;
+        const bool weakRc=state.rcKnown(now) && state.linkQualityPercent<92U;
+        if((weakDl || weakRc) && settledAfterStep){
+            if(targetPowerLevel<3U){
+                ++targetPowerLevel;
+                lastStepUpMs=now;
+            }
+            goodHalfSeconds=0;
+            return;
+        }
+
+        // Slow decay: never reduce TX power in flight / while ARM switch is enabled.
+        if(inputs.armEnabled || state.droneArmed){
+            goodHalfSeconds=0;
+            return;
+        }
+
+        const bool calmLink=state.linkActive && state.linkStatsValid && dlCount>=5U &&
+                            recentDlValid && recentDlPercent>=90U &&
+                            state.rcKnown(now) && state.downPercent>=90U &&
+                            state.linkQualityPercent>=98U;
+        if(calmLink){
+            if(targetPowerLevel>0U && ++goodHalfSeconds>=10U){ // 10 x 500 ms = 5.0 s continuous
+                --targetPowerLevel;
+                goodHalfSeconds=0;
+            }
+        }else{
+            goodHalfSeconds=0;
+        }
+    }
     constexpr uint32_t PID_RESEND_INTERVAL_MS = 200;
     constexpr uint32_t PID_REFRESH_INTERVAL_MS = 2000;
 
@@ -284,6 +360,8 @@ namespace
         txPacket.rollMountOffsetCd = offsetDegToCd(tuning.rollMountOffsetDeg);
         txPacket.pitchMountOffsetCd = offsetDegToCd(tuning.pitchMountOffsetDeg);
         txPacket.controlFlags = state.sdLogRequested && !inputs.armEnabled && !state.droneArmed ? RcProtocol::CONTROL_FLAG_SD_LOG : 0;
+        txPacket.controlFlags |= RcProtocol::CONTROL_FLAG_PA_PRESENT |
+            (uint16_t(state.radioPowerLevel & 3U) << RcProtocol::CONTROL_FLAG_PA_SHIFT);
         if (inputs.armEnabled)
         {
             txPacket.controlFlags |= RcProtocol::CONTROL_FLAG_ARM_ENABLE;
@@ -318,7 +396,7 @@ bool RadioLink::begin(RadioState& state)
         state.initialized=false;
         return false;
     }
-    radio.setPALevel(RF24_PA_MIN);
+    radio.setPALevel(RF24_PA_LOW);
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(false);
     radio.setRetries(0,0);
@@ -334,7 +412,8 @@ bool RadioLink::begin(RadioState& state)
     state.lastSendOk = false;
     state.linkActive = false;
     state.linkStatsValid=false;
-    state.radioPowerLevel=0;
+    targetPowerLevel=appliedPowerLevel=1U;
+    state.radioPowerLevel=1U;
     state.rxDeadline=state.rxPending=state.rxRecovered=state.rxPollGapUs=state.rxAfterTx=0;
     state.downSlots=state.downReceived=state.downMissed=state.downMaxGapMs=0;
     state.lastPayloadMs=state.downHz=state.downPercent=0;
@@ -345,8 +424,15 @@ bool RadioLink::begin(RadioState& state)
     state.txFailCount = 0;
     state.lastSendTimeMs = 0;
 
-    windowMs=millis();
-    windowSlots=windowRx=0;
+    const uint32_t startMs=millis();
+    bootMs=lastPaEvalMs=lastStepUpMs=startMs;
+    goodHalfSeconds=0;
+    recentDlPercent=100U;
+    recentDlValid=false;
+    seenLink=false;
+    dlHistory[0]={startMs,0U,0U};
+    dlHead=0;
+    dlCount=1U;
     tx=PendingTx{};
     radio.clearStatusFlags();
     lastPidSendMs = 0;
@@ -409,8 +495,9 @@ static void launchConfig(const ImuTuningState& imuTuning,
 static void launchRc(const ControlCommand& command,const ImuTuningState& tuning,
     const ControllerInputState& inputs,RadioState& state)
 {
-    // Fixed BASIC schedule. Applied settings share the same return slots.
-    tx.grant=state.txSequence%10U==0;
+    syncHardwarePower(state);
+    // Fixed 50 Hz return schedule (1 grant per 4 RC packets at 200 Hz).
+    tx.grant=state.txSequence%4U==0;
     if(!sendRcPacket(command,tuning,inputs,state)){
         state.driverFault=true;
         ++state.driverErrors;
@@ -529,15 +616,28 @@ void RadioLink::update(const ControlCommand& command, const ImuTuningState& imuT
         state.rcReport.valid=0;
         state.signalBars=0;
     }
-    if(now-windowMs>=1000U){
-        const uint32_t slots=state.downSlots-windowSlots, received=state.downReceived-windowRx;
-        state.linkStatsValid=slots!=0;
-        state.downPercent=slots?(100U*received+slots/2)/slots:0;
-        state.downHz=(received*1000U+(now-windowMs)/2)/(now-windowMs);
-        windowMs=now;
-        windowSlots=state.downSlots;
-        windowRx=state.downReceived;
+    if(uint32_t(now-dlHistory[dlHead].ms)>=500U){
+        const auto& prev=dlHistory[dlHead];
+        const uint32_t stepSlots=state.downSlots-prev.slots;
+        const uint32_t stepRx=state.downReceived-prev.rx;
+        recentDlValid=stepSlots>=10U;
+        if(recentDlValid)
+            recentDlPercent=uint8_t((100U*stepRx+stepSlots/2U)/stepSlots);
+
+        dlHead=uint8_t((dlHead+1U)%5U);
+        dlHistory[dlHead]={now,state.downSlots,state.downReceived};
+        if(dlCount<5U)++dlCount;
+        const uint8_t oldestIdx=uint8_t((dlHead+5U-(dlCount-1U))%5U);
+        const auto& base=dlHistory[oldestIdx];
+        const uint32_t slots=state.downSlots-base.slots;
+        const uint32_t received=state.downReceived-base.rx;
+        const uint32_t span=now-base.ms;
+        state.linkStatsValid=slots!=0U;
+        state.downPercent=slots?uint8_t((100U*received+slots/2U)/slots):0U;
+        state.downHz=span?(received*1000U+span/2U)/span:0U;
     }
+    evaluateAdaptivePower(now,inputs,state);
+    if(!tx.active && !tx.listening)syncHardwarePower(state);
     if(!launch && tx.configAllowed && !tx.active && age>=1600U && age<2400U){
         tx.configAllowed=false;
         launchConfig(imuTuning,positionTuning,altitudeTuning,inputs,state);
