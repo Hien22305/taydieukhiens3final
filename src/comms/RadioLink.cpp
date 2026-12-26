@@ -279,6 +279,13 @@ namespace
             RcProtocol::MotionTelemetryPacket p{};memcpy(&p,raw,sizeof(p));
             return MotionTransport::acceptMotion(p,now,state);
         }
+        if (magic == RcProtocol::GPS_TELEMETRY_MAGIC &&
+            payloadSize == sizeof(RcProtocol::GpsTelemetryPacket))
+        {
+            RcProtocol::GpsTelemetryPacket p{};
+            memcpy(&p, raw, sizeof(p));
+            return GpsTransport::acceptGps(p, now, state);
+        }
         if(magic==RcProtocol::PID_CONFIG_ACK_MAGIC&&payloadSize==sizeof(RcProtocol::PidConfigAckPacket)) {
             RcProtocol::PidConfigAckPacket p{};memcpy(&p,raw,sizeof(p));
             acceptPidAck(p,imuTuning,state);return true;
@@ -655,5 +662,13 @@ void RadioLink::update(const ControlCommand& command, const ImuTuningState& imuT
     )
     {
         state.tuneTelemetryValid = false;
+    }
+
+    if (
+        state.gpsTelemetryValid &&
+        now - state.gpsTelemetryReceivedMs >= RcProtocol::GPS_TELEMETRY_FRESH_MS
+    )
+    {
+        state.gpsTelemetryValid = false;
     }
 }

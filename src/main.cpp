@@ -229,7 +229,10 @@ void csvTask(void*)
         "fc_rc_total,fc_rc_gap_max_ms,fc_down_started_total,down_gap_max_ms,"
         "rx_skip_total,rx_open_max_us,rx_open_ge1900_total,rx_miss_ge1900_total,"
         "rx_short_miss_total,rx_open_last_hit_us,rx_open_last_miss_us,rx_close_last_miss_us,"
-        "rx_7ms_total,rx_7ms_pending_total,rx_7ms_recovered_total,rx_poll_gap_max_us,rx_after_tx_total";
+        "rx_7ms_total,rx_7ms_pending_total,rx_7ms_recovered_total,rx_poll_gap_max_us,rx_after_tx_total,"
+        "gps_valid,gps_pos_valid,gps_lat_e7,gps_lon_e7,gps_alt_cm,gps_vn_cms,gps_ve_cms,gps_hacc_cm,"
+        "gps_sats,gps_fix,gps_flags_hex,gps_age_ms,gps_pos_age_ms,gps_rx_total,"
+        "heading_valid,heading_cd,bat_mv,armed";
     bool needHeader=true, uartHeader=true;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -250,11 +253,22 @@ void csvTask(void*)
         const bool valid=TelemetryStatus::uiFresh(r,now) && isfinite(r.droneAltitudeEstimateCm);
         char altitude[24]={};
         if(valid) snprintf(altitude,sizeof altitude,"%.1f",r.droneAltitudeEstimateCm);
-        char row[640];
+        const bool gpsFresh=r.gpsFresh(now);
+        const auto& g=r.gpsTelemetry;
+        const bool gpsPosValid=gpsFresh && (g.flags & RcProtocol::GPS_POSITION)!=0;
+        char gpsAlt[24]={};
+        if (gpsFresh && (g.flags & RcProtocol::GPS_ALTITUDE) && g.altitudeCm!=INT32_MIN)
+            snprintf(gpsAlt,sizeof gpsAlt,"%ld",long(g.altitudeCm));
+        const bool headingValid=r.motionValid &&
+            uint32_t(now-r.motionReceivedMs)<RcProtocol::MOTION_FRESH_MS &&
+            (r.motion.flags & RcProtocol::MOTION_HEADING_VALID)!=0 &&
+            r.motion.headingCd<36000U;
+        char row[832];
         const int n=snprintf(row,sizeof row,
             "%u,%u,%u,%u,%u,%d,%u,%u,%u,%u,"
             "%u,%u,%u,%u,%u,%u,%d,%u,%u,%d,%u,%04X,%u,%s,"
-            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+            "%u,%u,%ld,%ld,%s,%d,%d,%d,%u,%u,%04X,%d,%d,%u,%u,%d,%d,%d\r\n",
             now,r.uiFcMs,unsigned(WiFi.status()==WL_CONNECTED),r.rcHz,r.inputHz,
             r.linkStatsValid?int(r.downPercent):-1,r.downHz,r.radioPowerLevel,
             r.rcStarts,r.configStarts,r.txOkCount,r.txFailCount,r.downSlots,r.downMissed,
@@ -271,7 +285,18 @@ void csvTask(void*)
             r.rcReport.receivedTotal,r.rcReport.maxGapTotalMs,r.rcReport.downStarts,r.downMaxGapMs,
             r.rxSkipped,r.rxOpenMaxUs,r.rxLate,r.rxLateMiss,r.rxShort,
             r.rxHitUs,r.rxMissUs,r.rxCloseUs,
-            r.rxDeadline,r.rxPending,r.rxRecovered,r.rxPollGapUs,r.rxAfterTx);
+            r.rxDeadline,r.rxPending,r.rxRecovered,r.rxPollGapUs,r.rxAfterTx,
+            unsigned(gpsFresh),unsigned(gpsPosValid),
+            gpsPosValid?long(g.latE7):0L,gpsPosValid?long(g.lonE7):0L,gpsAlt,
+            gpsFresh?int(g.velNCms):0,gpsFresh?int(g.velECms):0,
+            (gpsFresh && (g.flags & RcProtocol::GPS_ACCURACY) && g.hAccCm<65535U)?int(g.hAccCm):-1,
+            gpsFresh?unsigned(g.satellitesUsed):0U,gpsFresh?unsigned(g.fixType):0U,
+            gpsFresh?unsigned(g.flags):0U,
+            r.gpsReceived?int(now-r.gpsTelemetryReceivedMs):-1,
+            (gpsPosValid && g.positionAge10Ms<255U)?int(g.positionAge10Ms)*10:-1,
+            r.gpsReceived,unsigned(headingValid),headingValid?int(r.motion.headingCd):-1,
+            TelemetryStatus::uiFresh(r,now)?int(r.droneBatteryMillivolts):-1,
+            TelemetryStatus::imuFresh(r,now)?int(r.droneArmed):-1);
         if(n>0 && size_t(n)<sizeof row) {
             Serial0.write((const uint8_t*)row,n);
             if(usb) Serial.write((const uint8_t*)row,n);

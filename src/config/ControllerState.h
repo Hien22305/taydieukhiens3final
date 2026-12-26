@@ -97,6 +97,13 @@ struct RadioState
     }
     RcProtocol::MotionTelemetryPacket motion{};
     bool motionValid=false;uint32_t motionReceivedMs=0;
+    RcProtocol::GpsTelemetryPacket gpsTelemetry{};
+    bool gpsTelemetryValid=false;
+    uint32_t gpsTelemetryReceivedMs=0, gpsReceived=0;
+    bool gpsFresh(uint32_t now) const {
+        return gpsTelemetryValid && gpsTelemetry.magic==RcProtocol::GPS_TELEMETRY_MAGIC &&
+            uint32_t(now-gpsTelemetryReceivedMs)<RcProtocol::GPS_TELEMETRY_FRESH_MS;
+    }
     bool pidAckValid=false;uint32_t pidAppliedRevision=0;
     bool altitudeAckValid=false;uint32_t altitudeAppliedRevision=0;
 
@@ -208,6 +215,26 @@ inline bool acceptMotion(const RcProtocol::MotionTelemetryPacket& p,uint32_t now
     if(r.motionValid&&uint32_t(now-r.motionReceivedMs)<MOTION_FRESH_MS&&
        int32_t(p.fcMs-r.motion.fcMs)<=0)return true;
     r.motion=p;r.motionReceivedMs=now;r.motionValid=true;return true;
+}
+}
+
+namespace GpsTransport {
+inline bool acceptGps(const RcProtocol::GpsTelemetryPacket& p, uint32_t now, RadioState& r) {
+    using namespace RcProtocol;
+    if (p.magic != GPS_TELEMETRY_MAGIC || (p.flags & 0xC000U)) return false;
+    if ((p.flags & GPS_POSITION) &&
+        (p.latE7 < -900000000L || p.latE7 > 900000000L ||
+         p.lonE7 < -1800000000L || p.lonE7 > 1800000000L ||
+         p.positionAge10Ms == 255U)) return false;
+    if ((p.flags & GPS_ALTITUDE) && p.altitudeCm == INT32_MIN) return false;
+    if (r.gpsTelemetryValid && uint32_t(now - r.gpsTelemetryReceivedMs) < GPS_TELEMETRY_FRESH_MS &&
+        (int32_t(p.fcMs - r.gpsTelemetry.fcMs) < 0 ||
+         (p.fcMs == r.gpsTelemetry.fcMs && p.sequence == r.gpsTelemetry.sequence))) return true;
+    r.gpsTelemetry = p;
+    r.gpsTelemetryReceivedMs = now;
+    r.gpsTelemetryValid = true;
+    ++r.gpsReceived;
+    return true;
 }
 }
 
