@@ -1,0 +1,1024 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Drone Live Map</title>
+<style>
+  :root {
+    --bg: #0b121c;
+    --panel: rgba(15, 24, 38, 0.90);
+    --panel-solid: #111b2a;
+    --border: rgba(96, 125, 158, 0.35);
+    --text: #eef4fb;
+    --muted: #9ab0c7;
+    --ok: #38e09b;
+    --warn: #ffb946;
+    --bad: #ff5c6c;
+    --blue: #3ba4ff;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  #app { position: relative; width: 100%; height: 100%; }
+  #map {
+    width: 100%; height: 100%; display: block;
+    touch-action: none; cursor: grab;
+  }
+  #map:active { cursor: grabbing; }
+
+  /* Top bar */
+  .topbar {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: var(--panel); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 8px 12px; z-index: 10;
+    box-shadow: 0 6px 24px rgba(0,0,0,0.4);
+  }
+  .brand {
+    display: flex; align-items: center; gap: 8px;
+    font-weight: 700; font-size: 15px; margin-right: 4px;
+  }
+  .dot-status {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--warn); box-shadow: 0 0 8px var(--warn);
+    flex-shrink: 0;
+  }
+  .badge {
+    font-size: 12px; font-weight: 700; padding: 4px 8px;
+    border-radius: 6px; letter-spacing: 0.3px;
+    background: rgba(255,255,255,0.08); color: var(--muted);
+  }
+  .badge.ok { background: rgba(56, 224, 155, 0.18); color: var(--ok); border: 1px solid rgba(56,224,155,0.4); }
+  .badge.warn { background: rgba(255, 185, 70, 0.18); color: var(--warn); border: 1px solid rgba(255,185,70,0.4); }
+  .badge.bad { background: rgba(255, 92, 108, 0.22); color: var(--bad); border: 1px solid rgba(255,92,108,0.45); }
+
+  .status-text {
+    font-size: 13px; color: var(--muted); margin-right: auto;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px;
+  }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  select, button {
+    background: #1a293d; color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 10px; font-size: 13px; font-weight: 600;
+    cursor: pointer; outline: none;
+  }
+  button:hover, select:hover { background: #243752; }
+  button.active {
+    background: rgba(59, 164, 255, 0.25);
+    border-color: var(--blue); color: #8fd0ff;
+  }
+  button.demo-on {
+    background: rgba(255, 185, 70, 0.24);
+    border-color: var(--warn); color: #ffd485;
+  }
+
+  /* Left/Bottom HUD telemetry cards */
+  .hud {
+    position: absolute; left: 10px; bottom: 12px;
+    display: grid; grid-template-columns: repeat(4, minmax(92px, 1fr));
+    gap: 8px; background: var(--panel); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 12px; z-index: 10; max-width: min(560px, calc(100vw - 74px));
+    box-shadow: 0 6px 24px rgba(0,0,0,0.4);
+  }
+  .metric small {
+    display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px;
+  }
+  .metric strong {
+    font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .coord-bar {
+    grid-column: 1 / -1; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .coord-bar a {
+    color: #7cc4ff; text-decoration: none; font-weight: 600;
+  }
+  .coord-bar a:hover { text-decoration: underline; }
+
+  /* Floating right map tool buttons */
+  .map-tools {
+    position: absolute; right: 10px; bottom: 28px;
+    display: flex; flex-direction: column; gap: 7px; z-index: 10;
+  }
+  .tool-btn {
+    width: 44px; height: 44px; border-radius: 11px;
+    background: var(--panel); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); color: var(--text);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; font-weight: 700; padding: 0;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.38);
+  }
+  .tool-btn.small-label { font-size: 11px; line-height: 1.15; text-align: center; padding: 2px; }
+
+  .attribution {
+    position: absolute; right: 10px; bottom: 6px;
+    font-size: 10px; color: rgba(220,232,245,0.7);
+    background: rgba(10,16,24,0.65); padding: 2px 6px;
+    border-radius: 4px; pointer-events: none; z-index: 5;
+  }
+
+  /* Waiting GPS banner */
+  .banner {
+    position: absolute; top: 68px; left: 50%; transform: translateX(-50%);
+    background: rgba(20, 30, 46, 0.93); border: 1px solid rgba(255, 185, 70, 0.5);
+    color: #ffd791; padding: 7px 14px; border-radius: 999px;
+    font-size: 12.5px; font-weight: 600; z-index: 9;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+    white-space: nowrap; max-width: calc(100vw - 24px);
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .banner.hidden { display: none; }
+
+  /* Phone Wi-Fi modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 50; padding: 16px;
+  }
+  .modal-backdrop.hidden { display: none; }
+  .modal {
+    background: var(--panel-solid); border: 1px solid var(--border);
+    border-radius: 14px; padding: 18px; max-width: 430px; width: 100%;
+    box-shadow: 0 12px 36px rgba(0,0,0,0.6);
+  }
+  .modal h3 { margin: 0 0 8px; font-size: 17px; }
+  .modal p { margin: 6px 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
+  .url-box {
+    background: #0b121c; border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 12px; margin: 8px 0;
+    font-family: Consolas, monospace; font-size: 15px; font-weight: 700;
+    color: #69c0ff; user-select: text; word-break: break-all;
+  }
+
+  @media (max-width: 680px) {
+    .topbar { padding: 7px 9px; gap: 6px; }
+    .status-text { display: none; }
+    .hud {
+      grid-template-columns: repeat(4, minmax(64px, 1fr));
+      padding: 8px 10px; gap: 6px; bottom: 10px;
+    }
+    .metric strong { font-size: 14px; }
+    .metric small { font-size: 10px; }
+    .banner { top: auto; bottom: 148px; font-size: 11.5px; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <canvas id="map"></canvas>
+
+  <div class="topbar">
+    <div class="brand">
+      <span id="dotStatus" class="dot-status"></span>
+      <span>DRONE MAP</span>
+    </div>
+    <span id="armBadge" class="badge">DISARM</span>
+    <span id="fixBadge" class="badge warn">CHỜ GPS</span>
+    <span id="serialText" class="status-text">Đang kết nối Server...</span>
+
+    <div class="controls">
+      <select id="portSelect" title="Chọn cổng USB tay cầm ESP32-S3">
+        <option value="AUTO">USB: Tự động</option>
+      </select>
+      <button id="layerBtn" title="Đổi nền bản đồ">Vệ tinh</button>
+      <button id="demoBtn" title="Bay thử giả lập trong nhà">Giả lập</button>
+      <button id="phoneBtn" title="Xem địa chỉ mở trên Điện thoại">Điện thoại</button>
+    </div>
+  </div>
+
+  <div id="waitBanner" class="banner">
+    Chưa có Fix vệ tinh GPS — mang ra ngoài trời hoặc bấm "Giả lập" để xem thử
+  </div>
+
+  <div class="hud">
+    <div class="metric">
+      <small>Cách Home</small>
+      <strong id="mDist">—</strong>
+    </div>
+    <div class="metric">
+      <small>Độ cao</small>
+      <strong id="mAlt">—</strong>
+    </div>
+    <div class="metric">
+      <small>Tốc độ ngang</small>
+      <strong id="mSpeed">—</strong>
+    </div>
+    <div class="metric">
+      <small>Hướng mũi</small>
+      <strong id="mHeading">—</strong>
+    </div>
+    <div class="metric">
+      <small>Vệ tinh / Sai số</small>
+      <strong id="mSats">—</strong>
+    </div>
+    <div class="metric">
+      <small>Pin Drone</small>
+      <strong id="mBat">—</strong>
+    </div>
+    <div class="metric">
+      <small>Sóng RC / DL</small>
+      <strong id="mLink">—</strong>
+    </div>
+    <div class="metric">
+      <small>Gói GPS1 nhận</small>
+      <strong id="mGpsRx">0</strong>
+    </div>
+    <div class="coord-bar">
+      <span id="coordText">Tọa độ: Chưa có GPS Fix</span>
+      <a id="gmapsLink" href="#" target="_blank" rel="noopener" style="display:none">Mở Google Maps ↗</a>
+    </div>
+  </div>
+
+  <div class="map-tools">
+    <button id="followBtn" class="tool-btn small-label active" title="Tự động đi theo Drone">Bám<br>Drone</button>
+    <button id="fitBtn" class="tool-btn small-label" title="Thu phóng vừa Home & Drone">Home<br>+Drone</button>
+    <button id="zoomInBtn" class="tool-btn" title="Phóng to">+</button>
+    <button id="zoomOutBtn" class="tool-btn" title="Thu nhỏ">−</button>
+    <button id="setHomeBtn" class="tool-btn small-label" title="Đặt lại điểm Home tại vị trí Drone hiện tại">Đặt<br>Home</button>
+    <button id="clearTraceBtn" class="tool-btn small-label" title="Xóa đường vệt bay">Xóa<br>vệt</button>
+  </div>
+
+  <div id="attrText" class="attribution">Ảnh vệ tinh: Esri World Imagery</div>
+
+  <div id="phoneModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>Xem bản đồ trực tiếp trên Điện thoại</h3>
+      <p>1. Kết nối Điện thoại và Laptop vào <b>cùng một mạng Wi-Fi</b> (hoặc bật Hotspot 4G trên điện thoại cho Laptop bắt).</p>
+      <p>2. Mở trình duyệt Chrome / Safari trên điện thoại và nhập địa chỉ:</p>
+      <div id="lanUrlList"></div>
+      <p style="font-size:12px;color:#ffd485">Lưu ý: Nếu lần đầu mở trên điện thoại không vào được, hãy nhìn màn hình Laptop bấm <b>Allow access</b> khi Windows Firewall hỏi quyền cho Python (tích cả Private và Public).</p>
+      <div style="text-align:right;margin-top:12px">
+        <button id="closeModalBtn">Đóng</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+const DEG2RAD = Math.PI / 180;
+const DEFAULT_CENTER = [21.028511, 105.804817]; // Mặc định Hà Nội khi chưa có tọa độ
+
+const LAYERS = [
+  {
+    id: 'sat',
+    name: 'Vệ tinh',
+    maxNativeZoom: 18,
+    attr: 'Ảnh vệ tinh: Esri World Imagery',
+    url: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`
+  },
+  {
+    id: 'osm',
+    name: 'Đường phố',
+    maxNativeZoom: 19,
+    attr: 'Bản đồ: © OpenStreetMap',
+    url: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
+  },
+  {
+    id: 'grid',
+    name: 'Lưới Offline',
+    maxNativeZoom: 18,
+    attr: 'Chế độ Lưới tọa độ Offline (không cần mạng)',
+    url: null
+  }
+];
+
+const canvas = document.getElementById('map');
+const ctx = canvas.getContext('2d');
+const $ = id => document.getElementById(id);
+
+let layerIdx = 0;
+let zoom = 18.5;
+let centerLatLon = [...DEFAULT_CENTER];
+let hasCenteredOnRealFix = false;
+let followDrone = true;
+
+let appState = {
+  serialConnected: false,
+  demoMode: false,
+  streamFresh: false,
+  home: null,
+  trace: [],
+  telemetry: {},
+  lanUrls: []
+};
+
+// Smooth 60 FPS dead-reckoning state
+let smoothDrone = {
+  lat: null,
+  lon: null,
+  anchorLat: null,
+  anchorLon: null,
+  vnMs: 0,
+  veMs: 0,
+  anchorTimeMs: 0,
+  headingDeg: 0
+};
+
+// Tile cache
+const tileCache = new Map();
+
+function wgs84Scales(latDeg) {
+  const s = Math.sin(latDeg * DEG2RAD);
+  const d = 1 - 0.00669437999014 * s * s;
+  return [
+    DEG2RAD * 6378137 * (1 - 0.00669437999014) / (d * Math.sqrt(d)),
+    DEG2RAD * 6378137 * Math.cos(latDeg * DEG2RAD) / Math.sqrt(d)
+  ];
+}
+
+function metersPerPixel(latDeg, z) {
+  return (Math.cos(latDeg * DEG2RAD) * 2 * Math.PI * 6378137) / (256 * Math.pow(2, z));
+}
+
+function latLonToWorld(lat, lon, z) {
+  const scale = 256 * Math.pow(2, z);
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const s = Math.sin(clampedLat * DEG2RAD);
+  const x = (lon + 180) / 360 * scale;
+  const y = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * scale;
+  return [x, y];
+}
+
+function worldToLatLon(wx, wy, z) {
+  const scale = 256 * Math.pow(2, z);
+  const lon = ((wx / scale) * 360 - 180 + 540) % 360 - 180;
+  const n = Math.PI - (2 * Math.PI * wy) / scale;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  return [Math.max(-85, Math.min(85, lat)), lon];
+}
+
+function projectToScreen(lat, lon, cx, cy, w, h) {
+  const [px, py] = latLonToWorld(lat, lon, zoom);
+  const worldW = 256 * Math.pow(2, zoom);
+  let dx = px - cx;
+  dx -= Math.round(dx / worldW) * worldW;
+  return [w / 2 + dx, h / 2 + (py - cy)];
+}
+
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  const pw = Math.round(w * dpr);
+  const ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return [w, h];
+}
+
+function updateSmoothPosition(nowPerfMs) {
+  if (smoothDrone.anchorLat === null || smoothDrone.anchorLon === null) return;
+  const t = appState.telemetry || {};
+  let targetLat = smoothDrone.anchorLat;
+  let targetLon = smoothDrone.anchorLon;
+
+  if (appState.streamFresh && t.gpsPosValid) {
+    const dt = Math.min(0.45, Math.max(0, (nowPerfMs - smoothDrone.anchorTimeMs) / 1000));
+    const [ns, es] = wgs84Scales(smoothDrone.anchorLat);
+    if (ns > 1 && es > 1) {
+      targetLat += (smoothDrone.vnMs * dt) / ns;
+      targetLon += (smoothDrone.veMs * dt) / es;
+    }
+  }
+
+  if (smoothDrone.lat === null) {
+    smoothDrone.lat = targetLat;
+    smoothDrone.lon = targetLon;
+  } else {
+    // Exponential smoothing so frame transitions are silky at 60 FPS
+    smoothDrone.lat += (targetLat - smoothDrone.lat) * 0.28;
+    smoothDrone.lon += (targetLon - smoothDrone.lon) * 0.28;
+  }
+
+  if (typeof t.headingDeg === 'number') {
+    let diff = ((t.headingDeg - smoothDrone.headingDeg + 540) % 360) - 180;
+    smoothDrone.headingDeg = (smoothDrone.headingDeg + diff * 0.25 + 360) % 360;
+  }
+
+  if (followDrone && smoothDrone.lat !== null) {
+    centerLatLon[0] += (smoothDrone.lat - centerLatLon[0]) * 0.22;
+    centerLatLon[1] += (smoothDrone.lon - centerLatLon[1]) * 0.22;
+  }
+}
+
+function drawBackgroundGrid(w, h) {
+  ctx.fillStyle = '#0c1622';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(70, 105, 142, 0.22)';
+  ctx.lineWidth = 1;
+  const step = 64;
+  for (let x = (w / 2) % step; x < w; x += step) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+  }
+  for (let y = (h / 2) % step; y < h; y += step) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+}
+
+function drawTiles(w, h, cx, cy) {
+  const layer = LAYERS[layerIdx];
+  if (!layer.url) return;
+
+  const baseZ = Math.min(layer.maxNativeZoom, Math.max(2, Math.floor(zoom)));
+  const factor = Math.pow(2, zoom - baseZ);
+  const tileDrawSize = 256 * factor;
+  const baseCx = cx / factor;
+  const baseCy = cy / factor;
+  const originX = w / 2 - baseCx * factor;
+  const originY = h / 2 - baseCy * factor;
+  const numTiles = Math.pow(2, baseZ);
+
+  const minTx = Math.floor((baseCx - w / 2 / factor) / 256);
+  const maxTx = Math.floor((baseCx + w / 2 / factor) / 256);
+  const minTy = Math.floor((baseCy - h / 2 / factor) / 256);
+  const maxTy = Math.floor((baseCy + h / 2 / factor) / 256);
+
+  for (let tx = minTx; tx <= maxTx; tx++) {
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      if (ty < 0 || ty >= numTiles) continue;
+      const wrappedX = ((tx % numTiles) + numTiles) % numTiles;
+      const key = `${layer.id}/${baseZ}/${wrappedX}/${ty}`;
+      let img = tileCache.get(key);
+      if (!img) {
+        img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.src = layer.url(baseZ, wrappedX, ty);
+        tileCache.set(key, img);
+        if (tileCache.size > 320) {
+          const oldest = tileCache.keys().next().value;
+          tileCache.delete(oldest);
+        }
+      }
+      const drawX = originX + tx * tileDrawSize;
+      const drawY = originY + ty * tileDrawSize;
+      if (img.complete && img.naturalWidth > 0) {
+        ctx.drawImage(img, drawX, drawY, tileDrawSize + 0.6, tileDrawSize + 0.6);
+      } else if (baseZ > 2) {
+        // Fallback parent tile while zooming in so screen never flashes blank
+        const pZ = baseZ - 1;
+        const pKey = `${layer.id}/${pZ}/${wrappedX >> 1}/${ty >> 1}`;
+        const pImg = tileCache.get(pKey);
+        if (pImg && pImg.complete && pImg.naturalWidth > 0) {
+          const sx = (wrappedX & 1) * 128;
+          const sy = (ty & 1) * 128;
+          ctx.drawImage(pImg, sx, sy, 128, 128, drawX, drawY, tileDrawSize + 0.6, tileDrawSize + 0.6);
+        }
+      }
+    }
+  }
+}
+
+function drawScaleBar(w, h) {
+  const mpp = metersPerPixel(centerLatLon[0], zoom);
+  const targetMeters = mpp * 90;
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
+  let chosen = steps[0];
+  for (const s of steps) {
+    if (s <= targetMeters * 1.25) chosen = s;
+  }
+  const barPx = chosen / mpp;
+  const x = w - 66 - barPx;
+  const y = h - 34;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(11, 18, 28, 0.72)';
+  ctx.fillRect(x - 8, y - 16, barPx + 16, 24);
+  ctx.strokeStyle = '#eef4fb';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 4); ctx.lineTo(x, y + 2);
+  ctx.lineTo(x + barPx, y + 2); ctx.lineTo(x + barPx, y - 4);
+  ctx.stroke();
+  ctx.fillStyle = '#eef4fb';
+  ctx.font = '600 11px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText(chosen >= 1000 ? `${chosen / 1000} km` : `${chosen} m`, x + barPx / 2, y - 4);
+  ctx.restore();
+}
+
+function drawHomeMarker(x, y) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, 11, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(26, 184, 127, 0.92)';
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 11px system-ui';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('H', x, y + 0.5);
+  ctx.restore();
+}
+
+function drawDroneMarker(x, y, headingDeg, hasHeading, isLive, hAccM) {
+  const mpp = metersPerPixel(centerLatLon[0], zoom);
+
+  // 1. GPS accuracy circle (hAcc)
+  if (typeof hAccM === 'number' && hAccM > 0) {
+    const rPx = hAccM / mpp;
+    if (rPx >= 4 && rPx < 1600) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, rPx, 0, Math.PI * 2);
+      ctx.fillStyle = isLive ? 'rgba(59, 164, 255, 0.14)' : 'rgba(255, 185, 70, 0.12)';
+      ctx.fill();
+      ctx.strokeStyle = isLive ? 'rgba(92, 184, 255, 0.55)' : 'rgba(255, 185, 70, 0.5)';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // 2. Drone directional arrow + heading cone
+  ctx.save();
+  ctx.translate(x, y);
+  const rad = (hasHeading ? headingDeg : 0) * DEG2RAD;
+  ctx.rotate(rad);
+
+  if (hasHeading) {
+    const grad = ctx.createRadialGradient(0, 0, 4, 0, 0, 52);
+    grad.addColorStop(0, isLive ? 'rgba(59, 164, 255, 0.40)' : 'rgba(255, 185, 70, 0.32)');
+    grad.addColorStop(1, 'rgba(59, 164, 255, 0)');
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, 52, -Math.PI / 2 - 0.34, -Math.PI / 2 + 0.34);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+
+  // Outer pulse halo
+  ctx.beginPath();
+  ctx.arc(0, 0, 17, 0, Math.PI * 2);
+  ctx.fillStyle = isLive ? 'rgba(59, 164, 255, 0.22)' : 'rgba(255, 185, 70, 0.22)';
+  ctx.fill();
+
+  if (hasHeading) {
+    // Crisp navigation chevron pointing North (0 deg before rotation)
+    ctx.beginPath();
+    ctx.moveTo(0, -16);
+    ctx.lineTo(12, 12);
+    ctx.lineTo(0, 6);
+    ctx.lineTo(-12, 12);
+    ctx.closePath();
+    ctx.fillStyle = isLive ? '#2d9aff' : '#ffb946';
+    ctx.fill();
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  } else {
+    ctx.beginPath();
+    ctx.arc(0, 0, 9, 0, Math.PI * 2);
+    ctx.fillStyle = isLive ? '#2d9aff' : '#ffb946';
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderLoop(nowPerfMs) {
+  updateSmoothPosition(nowPerfMs);
+  const [w, h] = resizeCanvas();
+  const [cx, cy] = latLonToWorld(centerLatLon[0], centerLatLon[1], zoom);
+
+  drawBackgroundGrid(w, h);
+  drawTiles(w, h, cx, cy);
+
+  // Flight breadcrumb trace
+  const trace = appState.trace || [];
+  if (trace.length > 1) {
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < trace.length; i++) {
+      const [sx, sy] = projectToScreen(trace[i][0], trace[i][1], cx, cy, w, h);
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    if (smoothDrone.lat !== null) {
+      const [dx, dy] = projectToScreen(smoothDrone.lat, smoothDrone.lon, cx, cy, w, h);
+      ctx.lineTo(dx, dy);
+    }
+    ctx.strokeStyle = '#47b5ff';
+    ctx.lineWidth = 3;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Home -> Drone line & markers
+  const home = appState.home;
+  const hasDrone = (smoothDrone.lat !== null && smoothDrone.lon !== null);
+  if (home && hasDrone) {
+    const [hx, hy] = projectToScreen(home[0], home[1], cx, cy, w, h);
+    const [dx, dy] = projectToScreen(smoothDrone.lat, smoothDrone.lon, cx, cy, w, h);
+    ctx.save();
+    ctx.setLineDash([6, 6]);
+    ctx.strokeStyle = 'rgba(56, 224, 155, 0.8)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    ctx.lineTo(dx, dy);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (home) {
+    const [hx, hy] = projectToScreen(home[0], home[1], cx, cy, w, h);
+    drawHomeMarker(hx, hy);
+  }
+
+  if (hasDrone) {
+    const t = appState.telemetry || {};
+    const isLive = Boolean(appState.streamFresh && t.gpsPosValid);
+    const hasHdg = typeof t.headingDeg === 'number';
+    const [dx, dy] = projectToScreen(smoothDrone.lat, smoothDrone.lon, cx, cy, w, h);
+    drawDroneMarker(dx, dy, smoothDrone.headingDeg, hasHdg, isLive, t.hAccM);
+  }
+
+  drawScaleBar(w, h);
+  requestAnimationFrame(renderLoop);
+}
+
+// HUD updates
+function applyState(data) {
+  appState = data;
+  const t = data.telemetry || {};
+
+  // Connection dot & serial label
+  const dot = $('dotStatus');
+  if (data.demoMode) {
+    dot.style.background = '#ffb946';
+    dot.style.boxShadow = '0 0 8px #ffb946';
+  } else if (data.streamFresh && t.linkActive) {
+    dot.style.background = '#38e09b';
+    dot.style.boxShadow = '0 0 8px #38e09b';
+  } else if (data.serialConnected) {
+    dot.style.background = '#ffb946';
+    dot.style.boxShadow = '0 0 8px #ffb946';
+  } else {
+    dot.style.background = '#ff5c6c';
+    dot.style.boxShadow = '0 0 8px #ff5c6c';
+  }
+  $('serialText').textContent = data.serialStatus || '';
+
+  // Demo button state
+  $('demoBtn').classList.toggle('demo-on', Boolean(data.demoMode));
+  $('demoBtn').textContent = data.demoMode ? 'Tắt giả lập' : 'Giả lập';
+
+  // ARM badge
+  const armEl = $('armBadge');
+  if (t.armed === true) {
+    armEl.textContent = 'ARMED';
+    armEl.className = 'badge bad';
+  } else if (t.armed === false) {
+    armEl.textContent = 'DISARM';
+    armEl.className = 'badge ok';
+  } else {
+    armEl.textContent = 'CHỜ RF';
+    armEl.className = 'badge';
+  }
+
+  // GPS Fix badge & banner
+  const fixEl = $('fixBadge');
+  const banner = $('waitBanner');
+  if (data.demoMode) {
+    fixEl.textContent = 'DEMO 3D';
+    fixEl.className = 'badge warn';
+    banner.classList.add('hidden');
+  } else if (!data.streamFresh) {
+    fixEl.textContent = 'MẤT LUỒNG USB';
+    fixEl.className = 'badge bad';
+    banner.textContent = data.serialStatus || 'Chưa nhận được dữ liệu từ cổng USB tay cầm';
+    banner.classList.remove('hidden');
+  } else if (t.gpsPosValid) {
+    fixEl.textContent = t.fixType >= 3 ? `3D FIX (${t.sats})` : `2D FIX (${t.sats})`;
+    fixEl.className = 'badge ok';
+    banner.classList.add('hidden');
+  } else if (t.gpsValid) {
+    fixEl.textContent = `CHỜ FIX (${t.sats || 0} VT)`;
+    fixEl.className = 'badge warn';
+    banner.textContent = `Đã thông gói GPS1 (${t.gpsRxTotal} gói) — Chưa có Fix vệ tinh (mang ra ngoài trời hoặc bấm "Giả lập")`;
+    banner.classList.remove('hidden');
+  } else {
+    fixEl.textContent = 'CHỜ GPS1';
+    fixEl.className = 'badge warn';
+    banner.textContent = t.linkActive ? 'Đang chờ gói GPS1 từ Drone...' : 'Tay cầm chưa kết nối sóng nRF24 với Drone';
+    banner.classList.remove('hidden');
+  }
+
+  // Update drone anchor for 60 FPS interpolation
+  if (typeof t.lat === 'number' && typeof t.lon === 'number') {
+    smoothDrone.anchorLat = t.lat;
+    smoothDrone.anchorLon = t.lon;
+    smoothDrone.vnMs = t.vnMs || 0;
+    smoothDrone.veMs = t.veMs || 0;
+    smoothDrone.anchorTimeMs = performance.now();
+    if (!hasCenteredOnRealFix) {
+      centerLatLon = [t.lat, t.lon];
+      smoothDrone.lat = t.lat;
+      smoothDrone.lon = t.lon;
+      hasCenteredOnRealFix = true;
+    }
+  }
+
+  // Metrics
+  $('mDist').textContent = typeof t.distanceHomeM === 'number' ? `${t.distanceHomeM.toFixed(1)} m` : '—';
+  if (typeof t.altM === 'number') {
+    $('mAlt').textContent = `${t.altM.toFixed(1)} m`;
+  } else if (typeof t.gpsAltM === 'number') {
+    $('mAlt').textContent = `${t.gpsAltM.toFixed(1)} m (MSL)`;
+  } else {
+    $('mAlt').textContent = '—';
+  }
+  $('mSpeed').textContent = typeof t.speedMs === 'number' ? `${t.speedMs.toFixed(1)} m/s` : '—';
+  $('mHeading').textContent = typeof t.headingDeg === 'number' ? `${t.headingDeg.toFixed(0)}°` : '—';
+  const satsStr = typeof t.sats === 'number' ? `${t.sats}` : '—';
+  const accStr = typeof t.hAccM === 'number' ? ` ±${t.hAccM.toFixed(1)}m` : '';
+  $('mSats').textContent = satsStr + accStr;
+  $('mBat').textContent = typeof t.batV === 'number' ? `${t.batV.toFixed(2)} V` : '—';
+  if (t.linkActive) {
+    const rc = t.rcPct !== null && t.rcPct !== undefined ? `${t.rcPct}%` : '?';
+    const dl = t.downPct !== null && t.downPct !== undefined ? `${t.downPct}%` : '?';
+    $('mLink').textContent = `${rc} / ${dl}`;
+  } else {
+    $('mLink').textContent = 'Mất sóng';
+  }
+  $('mGpsRx').textContent = t.gpsRxTotal !== undefined ? String(t.gpsRxTotal) : '0';
+
+  if (typeof t.lat === 'number' && typeof t.lon === 'number') {
+    const coordStr = `${t.lat.toFixed(7)}, ${t.lon.toFixed(7)}`;
+    $('coordText').textContent = (t.gpsPosValid ? 'GPS Live: ' : 'Vị trí cuối: ') + coordStr;
+    const gLink = $('gmapsLink');
+    gLink.href = `https://www.google.com/maps?q=${t.lat.toFixed(7)},${t.lon.toFixed(7)}`;
+    gLink.style.display = 'inline';
+  } else {
+    $('coordText').textContent = 'Tọa độ: Chưa có GPS Fix';
+    $('gmapsLink').style.display = 'none';
+  }
+}
+
+// Zoom & Pan interactions (Mouse + Touch Pinch-to-Zoom)
+function setFollow(enabled) {
+  followDrone = enabled;
+  $('followBtn').classList.toggle('active', enabled);
+}
+
+function zoomAroundPoint(newZoom, screenX, screenY) {
+  const clamped = Math.max(3, Math.min(22, newZoom));
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  const [cx, cy] = latLonToWorld(centerLatLon[0], centerLatLon[1], zoom);
+  const targetWx = cx + (screenX - w / 2);
+  const targetWy = cy + (screenY - h / 2);
+  const [targetLat, targetLon] = worldToLatLon(targetWx, targetWy, zoom);
+
+  zoom = clamped;
+  const [newTargetWx, newTargetWy] = latLonToWorld(targetLat, targetLon, zoom);
+  const newCx = newTargetWx - (screenX - w / 2);
+  const newCy = newTargetWy - (screenY - h / 2);
+  centerLatLon = worldToLatLon(newCx, newCy, zoom);
+}
+
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const delta = e.deltaY < 0 ? 0.45 : -0.45;
+  if (followDrone) {
+    zoom = Math.max(3, Math.min(22, zoom + delta));
+  } else {
+    zoomAroundPoint(zoom + delta, e.clientX - rect.left, e.clientY - rect.top);
+  }
+}, { passive: false });
+
+const activePointers = new Map();
+let lastPinchDist = null;
+let lastPanMid = null;
+
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  lastPinchDist = null;
+  lastPanMid = null;
+});
+
+canvas.addEventListener('pointermove', e => {
+  if (!activePointers.has(e.pointerId)) return;
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  const pts = Array.from(activePointers.values());
+
+  if (pts.length === 1) {
+    if (lastPanMid) {
+      const dx = pts[0].x - lastPanMid.x;
+      const dy = pts[0].y - lastPanMid.y;
+      if (Math.hypot(dx, dy) > 2) setFollow(false);
+      const [cx, cy] = latLonToWorld(centerLatLon[0], centerLatLon[1], zoom);
+      centerLatLon = worldToLatLon(cx - dx, cy - dy, zoom);
+    }
+    lastPanMid = { x: pts[0].x, y: pts[0].y };
+    lastPinchDist = null;
+  } else if (pts.length >= 2) {
+    setFollow(false);
+    const midX = (pts[0].x + pts[1].x) / 2;
+    const midY = (pts[0].y + pts[1].y) / 2;
+    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+
+    if (lastPanMid) {
+      const [cx, cy] = latLonToWorld(centerLatLon[0], centerLatLon[1], zoom);
+      centerLatLon = worldToLatLon(cx - (midX - lastPanMid.x), cy - (midY - lastPanMid.y), zoom);
+    }
+    if (lastPinchDist && lastPinchDist > 12 && dist > 12) {
+      const rect = canvas.getBoundingClientRect();
+      const dz = Math.log2(dist / lastPinchDist);
+      zoomAroundPoint(zoom + dz, midX - rect.left, midY - rect.top);
+    }
+    lastPanMid = { x: midX, y: midY };
+    lastPinchDist = dist;
+  }
+});
+
+function removePointer(e) {
+  activePointers.delete(e.pointerId);
+  lastPinchDist = null;
+  lastPanMid = null;
+}
+canvas.addEventListener('pointerup', removePointer);
+canvas.addEventListener('pointercancel', removePointer);
+
+// UI Buttons
+$('followBtn').onclick = () => {
+  setFollow(!followDrone);
+  if (followDrone && smoothDrone.lat !== null) {
+    centerLatLon = [smoothDrone.lat, smoothDrone.lon];
+  }
+};
+
+$('fitBtn').onclick = () => {
+  const pts = [];
+  if (appState.home) pts.push(appState.home);
+  if (smoothDrone.lat !== null) pts.push([smoothDrone.lat, smoothDrone.lon]);
+  if (!pts.length) return;
+  if (pts.length === 1) {
+    centerLatLon = [...pts[0]];
+    zoom = Math.max(zoom, 18.5);
+    return;
+  }
+  setFollow(false);
+  const minLat = Math.min(pts[0][0], pts[1][0]);
+  const maxLat = Math.max(pts[0][0], pts[1][0]);
+  const minLon = Math.min(pts[0][1], pts[1][1]);
+  const maxLon = Math.max(pts[0][1], pts[1][1]);
+  centerLatLon = [(minLat + maxLat) / 2, (minLon + maxLon) / 2];
+
+  const padW = Math.max(160, canvas.clientWidth - 140);
+  const padH = Math.max(160, canvas.clientHeight - 240);
+  for (let z = 20; z >= 4; z -= 0.5) {
+    const [x1, y1] = latLonToWorld(maxLat, minLon, z);
+    const [x2, y2] = latLonToWorld(minLat, maxLon, z);
+    if (Math.abs(x2 - x1) <= padW && Math.abs(y2 - y1) <= padH) {
+      zoom = z;
+      break;
+    }
+  }
+};
+
+$('zoomInBtn').onclick = () => { zoom = Math.min(22, zoom + 0.8); };
+$('zoomOutBtn').onclick = () => { zoom = Math.max(3, zoom - 0.8); };
+
+$('layerBtn').onclick = () => {
+  layerIdx = (layerIdx + 1) % LAYERS.length;
+  $('layerBtn').textContent = LAYERS[layerIdx].name;
+  $('attrText').textContent = LAYERS[layerIdx].attr;
+};
+
+$('demoBtn').onclick = async () => {
+  const next = !appState.demoMode;
+  hasCenteredOnRealFix = false;
+  setFollow(true);
+  await fetch('/api/demo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: next })
+  });
+};
+
+$('setHomeBtn').onclick = async () => {
+  await fetch('/api/set_home', { method: 'POST' });
+};
+
+$('clearTraceBtn').onclick = async () => {
+  await fetch('/api/clear_trace', { method: 'POST' });
+};
+
+$('phoneBtn').onclick = () => {
+  const box = $('lanUrlList');
+  box.innerHTML = '';
+  const urls = appState.lanUrls || [];
+  if (!urls.length) {
+    box.innerHTML = '<div class="url-box">Chưa thấy mạng Wi-Fi / Hotspot trên Laptop</div>';
+  } else {
+    urls.forEach(u => {
+      const div = document.createElement('div');
+      div.className = 'url-box';
+      div.textContent = u;
+      box.appendChild(div);
+    });
+  }
+  $('phoneModal').classList.remove('hidden');
+};
+$('closeModalBtn').onclick = () => $('phoneModal').classList.add('hidden');
+$('phoneModal').onclick = e => {
+  if (e.target === $('phoneModal')) $('phoneModal').classList.add('hidden');
+};
+
+// COM Port selector
+async function refreshPorts() {
+  try {
+    const res = await fetch('/api/ports', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const sel = $('portSelect');
+    const currentReq = data.requestedPort || 'AUTO';
+    const autoLabel = data.connectedPort ? `USB: Tự động (${data.connectedPort})` : 'USB: Tự động';
+
+    const opts = [{ value: 'AUTO', label: autoLabel }];
+    (data.ports || []).forEach(p => {
+      const tag = p.isEsp32 ? ' [ESP32-S3]' : (p.isBluetooth ? ' [Bluetooth]' : '');
+      opts.push({ value: p.device, label: `${p.device}${tag}` });
+    });
+
+    sel.innerHTML = '';
+    opts.forEach(o => {
+      const el = document.createElement('option');
+      el.value = o.value;
+      el.textContent = o.label;
+      if (o.value.toUpperCase() === currentReq.toUpperCase()) el.selected = true;
+      sel.appendChild(el);
+    });
+  } catch (_) {}
+}
+
+$('portSelect').onchange = async e => {
+  hasCenteredOnRealFix = false;
+  await fetch('/api/port', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ port: e.target.value })
+  });
+  setTimeout(refreshPorts, 800);
+};
+
+// Real-time EventSource stream + fallback poll
+let lastUpdatePerf = 0;
+function startStream() {
+  const es = new EventSource('/api/stream');
+  es.onmessage = evt => {
+    try {
+      lastUpdatePerf = performance.now();
+      applyState(JSON.parse(evt.data));
+    } catch (_) {}
+  };
+  es.onerror = () => {
+    // EventSource reconnects automatically
+  };
+}
+
+setInterval(async () => {
+  if (performance.now() - lastUpdatePerf > 2000) {
+    try {
+      const r = await fetch('/api/state', { cache: 'no-store' });
+      if (r.ok) {
+        lastUpdatePerf = performance.now();
+        applyState(await r.json());
+      }
+    } catch (_) {}
+  }
+}, 1500);
+
+setInterval(refreshPorts, 4000);
+refreshPorts();
+startStream();
+requestAnimationFrame(renderLoop);
+</script>
+</body>
+</html>
