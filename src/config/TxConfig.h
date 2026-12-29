@@ -10,7 +10,8 @@ namespace AppConfig
     constexpr uint8_t ADC_AVERAGE_SAMPLES = 8;
     constexpr uint16_t ADC_SAMPLE_DELAY_US = 10;
     constexpr uint32_t RADIO_SEND_INTERVAL_MS = 5; // 200 Hz RC transmit target
-    constexpr uint8_t RADIO_CHANNEL = 115; // 2515 MHz, outside 2.4 GHz Wi-Fi band
+    // Channel 76 (2476 MHz): inside 2.4 GHz PA+LNA/antenna resonance, above Wi-Fi Ch 11.
+    constexpr uint8_t RADIO_CHANNEL = 76;
 
     // Pipe addresses are shared in RcProtocol.h.
 

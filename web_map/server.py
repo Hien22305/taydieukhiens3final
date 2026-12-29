@@ -30,6 +30,7 @@ import serial.tools.list_ports
 
 HERE = Path(__file__).resolve().parent
 INDEX_PATH = HERE / "index.html"
+LAST_POS_PATH = HERE / "last_position.json"
 BAUD_RATE = 115200
 DEFAULT_HTTP_PORT = 8787
 
@@ -142,6 +143,11 @@ class TelemetryHub:
         self.demo_mode: bool = False
 
         self.home: list[float] | None = None
+        self._was_armed: bool | None = None
+        self.my_location: dict | None = None
+        self.last_real_fix: dict | None = None
+        self._last_fix_dirty: bool = False
+        self._last_disk_save_mono: float = 0.0
         self.valid_fix_streak: int = 0
         self.trace: collections.deque[list[float]] = collections.deque(maxlen=3000)
         self.last_heading_deg: float | None = None
@@ -151,6 +157,7 @@ class TelemetryHub:
 
         self._subscribers: list[queue.Queue[str]] = []
         self._port_change_event = threading.Event()
+        self._load_last_position()
 
     def subscribe(self) -> queue.Queue[str]:
         q: queue.Queue[str] = queue.Queue(maxsize=3)
@@ -200,14 +207,86 @@ class TelemetryHub:
             self.trace.clear()
             self.valid_fix_streak = 0
             if enabled:
-                self.home = [DEMO_BASE_LAT, DEMO_BASE_LON]
+                if self.my_location is not None:
+                    self.home = [self.my_location["lat"], self.my_location["lon"]]
+                else:
+                    self.home = [DEMO_BASE_LAT, DEMO_BASE_LON]
                 self.serial_status = "Chế độ Giả lập bay (Demo)"
             else:
-                self.home = None
-                self.telemetry = {}
+                self._restore_from_last_fix_unlocked()
                 self.serial_status = "Đã tắt giả lập, đang kết nối USB..."
         self._port_change_event.set()
         self.broadcast()
+
+    def _load_last_position(self) -> None:
+        if not LAST_POS_PATH.exists():
+            return
+        try:
+            data = json.loads(LAST_POS_PATH.read_text(encoding="utf-8"))
+            lat = data.get("lat")
+            lon = data.get("lon")
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                if math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                    if not (lat == 0 and lon == 0):
+                        self.last_real_fix = data
+                        with self.lock:
+                            self._restore_from_last_fix_unlocked()
+        except Exception:
+            pass
+
+    def _restore_from_last_fix_unlocked(self) -> None:
+        if not self.last_real_fix:
+            self.home = None
+            self.telemetry = {}
+            return
+        saved = self.last_real_fix
+        saved_home = saved.get("home")
+        if (
+            isinstance(saved_home, list)
+            and len(saved_home) == 2
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in saved_home)
+        ):
+            self.home = [float(saved_home[0]), float(saved_home[1])]
+        else:
+            self.home = None
+        hdg = saved.get("headingDeg")
+        if isinstance(hdg, (int, float)) and math.isfinite(hdg):
+            self.last_heading_deg = round(float(hdg), 1)
+        self.telemetry = {
+            "linkActive": False,
+            "gpsValid": False,
+            "gpsPosValid": False,
+            "lat": float(saved["lat"]),
+            "lon": float(saved["lon"]),
+            "altM": saved.get("altM"),
+            "gpsAltM": saved.get("gpsAltM"),
+            "hAccM": saved.get("hAccM"),
+            "sats": saved.get("sats", 0),
+            "fixType": saved.get("fixType", 0),
+            "headingDeg": self.last_heading_deg,
+            "headingLive": False,
+            "lastFixAt": saved.get("lastFixAt"),
+            "lastFixDate": saved.get("savedDate"),
+        }
+        self._recompute_home_offset_unlocked()
+
+    def _write_last_fix_to_disk(self, payload: dict) -> None:
+        try:
+            tmp_path = LAST_POS_PATH.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, LAST_POS_PATH)
+        except OSError:
+            pass
+
+    def flush_last_position(self) -> None:
+        payload: dict | None = None
+        with self.lock:
+            if self._last_fix_dirty and self.last_real_fix is not None:
+                payload = dict(self.last_real_fix)
+                self._last_fix_dirty = False
+                self._last_disk_save_mono = time.monotonic()
+        if payload is not None:
+            self._write_last_fix_to_disk(payload)
 
     def set_home_now(self) -> bool:
         with self.lock:
@@ -224,6 +303,21 @@ class TelemetryHub:
         with self.lock:
             self.trace.clear()
         self.broadcast()
+
+    def set_my_location(self, lat: float | None, lon: float | None, acc_m: float | None) -> bool:
+        if lat is None or lon is None:
+            return False
+        if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return False
+        clean_acc = round(acc_m, 1) if (acc_m is not None and math.isfinite(acc_m) and acc_m >= 0) else None
+        with self.lock:
+            self.my_location = {
+                "lat": round(lat, 7),
+                "lon": round(lon, 7),
+                "accM": clean_acc,
+            }
+        self.broadcast()
+        return True
 
     def _recompute_home_offset_unlocked(self) -> None:
         lat = self.telemetry.get("lat")
@@ -301,9 +395,13 @@ class TelemetryHub:
         down_age_ms = parse_int(row.get("down_age_ms"), -1)
         link_active = (down_age_ms >= 0 and down_age_ms < 350)
 
+        disk_payload_to_write: dict | None = None
         with self.lock:
             if self.demo_mode:
                 return
+            just_armed = (armed is True and self._was_armed is False)
+            if armed is not None:
+                self._was_armed = armed
             if heading_deg is not None:
                 self.last_heading_deg = round(heading_deg, 1)
             self.rows_received += 1
@@ -311,19 +409,53 @@ class TelemetryHub:
 
             if gps_pos_valid and lat is not None and lon is not None:
                 self.valid_fix_streak += 1
-                if self.home is None:
+                if just_armed:
+                    # Re-latch launch Home on every new ARM takeoff (matching FC Option B)
+                    self.home = [lat, lon]
+                    self.trace.clear()
+                elif self.home is None:
                     good_3d = (fix_type >= 3 and (hacc_m is None or hacc_m <= 15.0))
                     if good_3d or self.valid_fix_streak >= 5:
                         self.home = [lat, lon]
                 self._append_trace_unlocked(lat, lon)
+
+                now_time_str = time.strftime("%H:%M:%S")
+                now_date_str = time.strftime("%Y-%m-%d %H:%M:%S")
+                self.last_real_fix = {
+                    "lat": round(lat, 7),
+                    "lon": round(lon, 7),
+                    "altM": alt_m,
+                    "gpsAltM": gps_alt_m,
+                    "hAccM": hacc_m,
+                    "headingDeg": self.last_heading_deg,
+                    "sats": sats,
+                    "fixType": fix_type,
+                    "home": self.home,
+                    "lastFixAt": now_time_str,
+                    "savedDate": now_date_str,
+                }
+                self._last_fix_dirty = True
+                if (now_mono - self._last_disk_save_mono) >= 1.0:
+                    disk_payload_to_write = dict(self.last_real_fix)
+                    self._last_fix_dirty = False
+                    self._last_disk_save_mono = now_mono
             else:
                 self.valid_fix_streak = 0
+                if self._last_fix_dirty and self.last_real_fix is not None:
+                    disk_payload_to_write = dict(self.last_real_fix)
+                    self._last_fix_dirty = False
+                    self._last_disk_save_mono = now_mono
 
-            # Keep last known lat/lon visible (marked stale) if GPS drops momentarily
+            # Keep last known lat/lon visible (marked stale) if GPS or RF link drops
             prev_lat = self.telemetry.get("lat")
             prev_lon = self.telemetry.get("lon")
+            if prev_lat is None and self.last_real_fix is not None:
+                prev_lat = self.last_real_fix["lat"]
+                prev_lon = self.last_real_fix["lon"]
             cur_lat = lat if lat is not None else prev_lat
             cur_lon = lon if lon is not None else prev_lon
+            last_fix_at = self.last_real_fix.get("lastFixAt") if self.last_real_fix else None
+            last_fix_date = self.last_real_fix.get("savedDate") if self.last_real_fix else None
 
             self.telemetry = {
                 "s3Ms": parse_int(row.get("s3_ms")),
@@ -337,8 +469,8 @@ class TelemetryHub:
                 "armed": armed,
                 "sdState": parse_int(row.get("sd_state"), -1),
                 "batV": bat_v,
-                "altM": alt_m,
-                "gpsAltM": gps_alt_m,
+                "altM": alt_m if alt_m is not None else (self.last_real_fix.get("altM") if (not gps_pos_valid and self.last_real_fix) else None),
+                "gpsAltM": gps_alt_m if gps_alt_m is not None else (self.last_real_fix.get("gpsAltM") if (not gps_pos_valid and self.last_real_fix) else None),
                 "gpsValid": gps_valid,
                 "gpsPosValid": gps_pos_valid,
                 "lat": cur_lat,
@@ -346,7 +478,7 @@ class TelemetryHub:
                 "vnMs": round(vn_ms, 2),
                 "veMs": round(ve_ms, 2),
                 "speedMs": round(speed_ms, 2),
-                "hAccM": hacc_m,
+                "hAccM": hacc_m if hacc_m is not None else (self.last_real_fix.get("hAccM") if (not gps_pos_valid and self.last_real_fix) else None),
                 "sats": sats,
                 "fixType": fix_type,
                 "gpsFlagsHex": row.get("gps_flags_hex", "0000"),
@@ -355,8 +487,12 @@ class TelemetryHub:
                 "gpsRxTotal": parse_int(row.get("gps_rx_total")),
                 "headingDeg": self.last_heading_deg,
                 "headingLive": hdg_valid,
+                "lastFixAt": last_fix_at,
+                "lastFixDate": last_fix_date,
             }
             self._recompute_home_offset_unlocked()
+        if disk_payload_to_write is not None:
+            self._write_last_fix_to_disk(disk_payload_to_write)
         self.broadcast()
 
     def step_demo(self, t: float) -> None:
@@ -429,6 +565,7 @@ class TelemetryHub:
             "streamAgeS": stream_age,
             "rowsReceived": self.rows_received,
             "home": self.home,
+            "myLocation": self.my_location,
             "trace": list(self.trace),
             "telemetry": self.telemetry,
             "lanUrls": [f"http://{ip}:{self.http_port}" for ip in get_lan_ips()],
@@ -527,6 +664,7 @@ def serial_worker(hub: TelemetryHub) -> None:
             hub.broadcast()
             hub._port_change_event.wait(1.5)
         finally:
+            hub.flush_last_position()
             if ser is not None:
                 try:
                     ser.close()
@@ -637,6 +775,15 @@ def make_handler(hub: TelemetryHub):
             if path == "/api/clear_trace":
                 hub.clear_trace()
                 self._send_json({"ok": True})
+                return
+
+            if path == "/api/my_location":
+                data = self._read_json_body()
+                lat = parse_float(str(data.get("lat", "")))
+                lon = parse_float(str(data.get("lon", "")))
+                acc = parse_float(str(data.get("accM", "")))
+                ok = hub.set_my_location(lat, lon, acc)
+                self._send_json({"ok": ok})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")

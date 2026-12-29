@@ -170,6 +170,8 @@
     .metric strong { font-size: 14px; }
     .metric small { font-size: 10px; }
     .banner { top: auto; bottom: 148px; font-size: 11.5px; }
+    .map-tools { gap: 5px; bottom: 22px; }
+    .tool-btn { width: 40px; height: 38px; }
   }
 </style>
 </head>
@@ -235,13 +237,15 @@
     </div>
     <div class="coord-bar">
       <span id="coordText">Tọa độ: Chưa có GPS Fix</span>
+      <span id="myDistText" style="color:#d8b4fe;font-weight:600;display:none"></span>
       <a id="gmapsLink" href="#" target="_blank" rel="noopener" style="display:none">Mở Google Maps ↗</a>
     </div>
   </div>
 
   <div class="map-tools">
     <button id="followBtn" class="tool-btn small-label active" title="Tự động đi theo Drone">Bám<br>Drone</button>
-    <button id="fitBtn" class="tool-btn small-label" title="Thu phóng vừa Home & Drone">Home<br>+Drone</button>
+    <button id="myLocBtn" class="tool-btn small-label" title="Định vị và nhảy tới vị trí hiện tại của máy tính">Vị trí<br>tôi</button>
+    <button id="fitBtn" class="tool-btn small-label" title="Thu phóng vừa tất cả điểm trên bản đồ">Toàn<br>cảnh</button>
     <button id="zoomInBtn" class="tool-btn" title="Phóng to">+</button>
     <button id="zoomOutBtn" class="tool-btn" title="Thu nhỏ">−</button>
     <button id="setHomeBtn" class="tool-btn small-label" title="Đặt lại điểm Home tại vị trí Drone hiện tại">Đặt<br>Home</button>
@@ -309,10 +313,16 @@ let appState = {
   demoMode: false,
   streamFresh: false,
   home: null,
+  myLocation: null,
   trace: [],
   telemetry: {},
   lanUrls: []
 };
+
+// Browser / Computer current geolocation
+let localMyPos = null;
+let geoWatchId = null;
+let lastSentMyPos = null;
 
 // Smooth 60 FPS dead-reckoning state
 let smoothDrone = {
@@ -529,6 +539,64 @@ function drawHomeMarker(x, y) {
   ctx.restore();
 }
 
+function getEffectiveMyPos() {
+  return localMyPos || appState.myLocation || null;
+}
+
+function distanceMeters(lat1, lon1, lat2, lon2) {
+  const [ns, es] = wgs84Scales((lat1 + lat2) * 0.5);
+  const dLat = (lat2 - lat1) * ns;
+  let dLonDeg = ((lon2 - lon1 + 540) % 360) - 180;
+  return Math.hypot(dLat, dLonDeg * es);
+}
+
+function drawMyLocationMarker(x, y, accM) {
+  const mpp = metersPerPixel(centerLatLon[0], zoom);
+  if (typeof accM === 'number' && accM > 0) {
+    const rPx = accM / mpp;
+    if (rPx >= 6 && rPx < 360) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, rPx, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.13)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(192, 132, 252, 0.5)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, 15, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(168, 85, 247, 0.28)';
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(x, y, 8.5, 0, Math.PI * 2);
+  ctx.fillStyle = '#a855f7';
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+
+  // Label pill "TÔI"
+  ctx.font = '700 10.5px system-ui';
+  const label = 'TÔI';
+  const tw = ctx.measureText(label).width;
+  ctx.fillStyle = 'rgba(20, 14, 36, 0.85)';
+  ctx.fillRect(x - tw / 2 - 5, y - 27, tw + 10, 15);
+  ctx.strokeStyle = 'rgba(192, 132, 252, 0.6)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x - tw / 2 - 5, y - 27, tw + 10, 15);
+  ctx.fillStyle = '#e9d5ff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x, y - 19.5);
+  ctx.restore();
+}
+
 function drawDroneMarker(x, y, headingDeg, hasHeading, isLive, hAccM) {
   const mpp = metersPerPixel(centerLatLon[0], zoom);
 
@@ -595,6 +663,23 @@ function drawDroneMarker(x, y, headingDeg, hasHeading, isLive, hAccM) {
     ctx.stroke();
   }
   ctx.restore();
+
+  if (!isLive) {
+    ctx.save();
+    ctx.font = '700 10.5px system-ui';
+    const label = 'VỊ TRÍ CUỐI';
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(28, 20, 8, 0.88)';
+    ctx.fillRect(x - tw / 2 - 6, y - 33, tw + 12, 16);
+    ctx.strokeStyle = 'rgba(255, 185, 70, 0.75)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x - tw / 2 - 6, y - 33, tw + 12, 16);
+    ctx.fillStyle = '#ffd78a';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x, y - 25);
+    ctx.restore();
+  }
 }
 
 function renderLoop(nowPerfMs) {
@@ -626,9 +711,25 @@ function renderLoop(nowPerfMs) {
     ctx.restore();
   }
 
-  // Home -> Drone line & markers
+  // Home / MyLocation -> Drone lines & markers
   const home = appState.home;
+  const myPos = getEffectiveMyPos();
   const hasDrone = (smoothDrone.lat !== null && smoothDrone.lon !== null);
+
+  if (myPos && hasDrone) {
+    const [mx, my] = projectToScreen(myPos.lat, myPos.lon, cx, cy, w, h);
+    const [dx, dy] = projectToScreen(smoothDrone.lat, smoothDrone.lon, cx, cy, w, h);
+    ctx.save();
+    ctx.setLineDash([4, 6]);
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.65)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(mx, my);
+    ctx.lineTo(dx, dy);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   if (home && hasDrone) {
     const [hx, hy] = projectToScreen(home[0], home[1], cx, cy, w, h);
     const [dx, dy] = projectToScreen(smoothDrone.lat, smoothDrone.lon, cx, cy, w, h);
@@ -641,6 +742,11 @@ function renderLoop(nowPerfMs) {
     ctx.lineTo(dx, dy);
     ctx.stroke();
     ctx.restore();
+  }
+
+  if (myPos) {
+    const [mx, my] = projectToScreen(myPos.lat, myPos.lon, cx, cy, w, h);
+    drawMyLocationMarker(mx, my, myPos.accM);
   }
 
   if (home) {
@@ -661,9 +767,54 @@ function renderLoop(nowPerfMs) {
 }
 
 // HUD updates
+const LS_LAST_FIX_KEY = 'drone_last_real_fix_v1';
+
+function loadBrowserCachedFix() {
+  try {
+    const raw = localStorage.getItem(LS_LAST_FIX_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj.lat === 'number' && typeof obj.lon === 'number') return obj;
+  } catch (_) {}
+  return null;
+}
+
+function saveBrowserCachedFix(t) {
+  try {
+    localStorage.setItem(LS_LAST_FIX_KEY, JSON.stringify({
+      lat: t.lat,
+      lon: t.lon,
+      altM: t.altM,
+      gpsAltM: t.gpsAltM,
+      hAccM: t.hAccM,
+      headingDeg: t.headingDeg,
+      lastFixAt: t.lastFixAt || new Date().toTimeString().slice(0, 8)
+    }));
+  } catch (_) {}
+}
+
 function applyState(data) {
   appState = data;
   const t = data.telemetry || {};
+
+  // Fallback to browser localStorage if server has no coordinates yet
+  if (!data.demoMode && (typeof t.lat !== 'number' || typeof t.lon !== 'number')) {
+    const cached = loadBrowserCachedFix();
+    if (cached) {
+      t.lat = cached.lat;
+      t.lon = cached.lon;
+      if (t.altM === undefined) t.altM = cached.altM;
+      if (t.gpsAltM === undefined) t.gpsAltM = cached.gpsAltM;
+      if (t.hAccM === undefined) t.hAccM = cached.hAccM;
+      if (t.headingDeg === undefined) t.headingDeg = cached.headingDeg;
+      if (!t.lastFixAt) t.lastFixAt = cached.lastFixAt;
+    }
+  } else if (!data.demoMode && data.streamFresh && t.gpsPosValid && typeof t.lat === 'number' && typeof t.lon === 'number') {
+    saveBrowserCachedFix(t);
+  }
+
+  const isLiveFix = Boolean(data.streamFresh && t.gpsPosValid);
+  const hasSavedCoord = (typeof t.lat === 'number' && typeof t.lon === 'number');
 
   // Connection dot & serial label
   const dot = $('dotStatus');
@@ -702,28 +853,35 @@ function applyState(data) {
   // GPS Fix badge & banner
   const fixEl = $('fixBadge');
   const banner = $('waitBanner');
+  const savedTimeNote = t.lastFixAt ? ` (lúc ${t.lastFixAt})` : '';
   if (data.demoMode) {
     fixEl.textContent = 'DEMO 3D';
     fixEl.className = 'badge warn';
     banner.classList.add('hidden');
   } else if (!data.streamFresh) {
-    fixEl.textContent = 'MẤT LUỒNG USB';
-    fixEl.className = 'badge bad';
-    banner.textContent = data.serialStatus || 'Chưa nhận được dữ liệu từ cổng USB tay cầm';
+    fixEl.textContent = hasSavedCoord ? 'VỊ TRÍ CUỐI' : 'MẤT LUỒNG USB';
+    fixEl.className = hasSavedCoord ? 'badge warn' : 'badge bad';
+    banner.textContent = hasSavedCoord
+      ? `Đã lưu vị trí cuối cùng của Drone${savedTimeNote} — bấm "Vị trí tôi" để đối chiếu khoảng cách đi tìm`
+      : (data.serialStatus || 'Chưa nhận được dữ liệu từ cổng USB tay cầm');
     banner.classList.remove('hidden');
   } else if (t.gpsPosValid) {
     fixEl.textContent = t.fixType >= 3 ? `3D FIX (${t.sats})` : `2D FIX (${t.sats})`;
     fixEl.className = 'badge ok';
     banner.classList.add('hidden');
   } else if (t.gpsValid) {
-    fixEl.textContent = `CHỜ FIX (${t.sats || 0} VT)`;
+    fixEl.textContent = hasSavedCoord ? 'MẤT FIX - GIỮ ĐIỂM CUỐI' : `CHỜ FIX (${t.sats || 0} VT)`;
     fixEl.className = 'badge warn';
-    banner.textContent = `Đã thông gói GPS1 (${t.gpsRxTotal} gói) — Chưa có Fix vệ tinh (mang ra ngoài trời hoặc bấm "Giả lập")`;
+    banner.textContent = hasSavedCoord
+      ? `Mất GPS Fix — đang giữ vị trí cuối cùng${savedTimeNote}`
+      : `Đã thông gói GPS1 (${t.gpsRxTotal} gói) — Chưa có Fix vệ tinh (mang ra ngoài trời hoặc bấm "Giả lập")`;
     banner.classList.remove('hidden');
   } else {
-    fixEl.textContent = 'CHỜ GPS1';
+    fixEl.textContent = hasSavedCoord ? 'MẤT SÓNG - VỊ TRÍ CUỐI' : 'CHỜ GPS1';
     fixEl.className = 'badge warn';
-    banner.textContent = t.linkActive ? 'Đang chờ gói GPS1 từ Drone...' : 'Tay cầm chưa kết nối sóng nRF24 với Drone';
+    banner.textContent = hasSavedCoord
+      ? `Mất sóng Drone — đang ghim vị trí cuối cùng${savedTimeNote} trên bản đồ`
+      : (t.linkActive ? 'Đang chờ gói GPS1 từ Drone...' : 'Tay cầm chưa kết nối sóng nRF24 với Drone');
     banner.classList.remove('hidden');
   }
 
@@ -766,9 +924,27 @@ function applyState(data) {
   }
   $('mGpsRx').textContent = t.gpsRxTotal !== undefined ? String(t.gpsRxTotal) : '0';
 
-  if (typeof t.lat === 'number' && typeof t.lon === 'number') {
+  const myPos = getEffectiveMyPos();
+  $('myLocBtn').classList.toggle('active', Boolean(myPos));
+  const myDistEl = $('myDistText');
+  if (myPos && typeof t.lat === 'number' && typeof t.lon === 'number') {
+    const dm = distanceMeters(myPos.lat, myPos.lon, t.lat, t.lon);
+    myDistEl.textContent = dm >= 1000 ? `Cách tôi: ${(dm / 1000).toFixed(2)} km` : `Cách tôi: ${dm.toFixed(1)} m`;
+    myDistEl.style.display = 'inline';
+  } else if (myPos) {
+    const accInfo = typeof myPos.accM === 'number' ? ` (±${Math.round(myPos.accM)}m)` : '';
+    myDistEl.textContent = `Tôi: ${myPos.lat.toFixed(5)}, ${myPos.lon.toFixed(5)}${accInfo}`;
+    myDistEl.style.display = 'inline';
+  } else {
+    myDistEl.style.display = 'none';
+  }
+
+  if (hasSavedCoord) {
     const coordStr = `${t.lat.toFixed(7)}, ${t.lon.toFixed(7)}`;
-    $('coordText').textContent = (t.gpsPosValid ? 'GPS Live: ' : 'Vị trí cuối: ') + coordStr;
+    const prefix = isLiveFix
+      ? 'GPS Live: '
+      : `Vị trí cuối${t.lastFixAt ? ' (' + t.lastFixAt + ')' : ''}: `;
+    $('coordText').textContent = prefix + coordStr;
     const gLink = $('gmapsLink');
     gLink.href = `https://www.google.com/maps?q=${t.lat.toFixed(7)},${t.lon.toFixed(7)}`;
     gLink.style.display = 'inline';
@@ -873,21 +1049,102 @@ $('followBtn').onclick = () => {
   }
 };
 
+function syncMyLocationToServer(pos) {
+  if (lastSentMyPos && distanceMeters(lastSentMyPos.lat, lastSentMyPos.lon, pos.lat, pos.lon) < 1.5) {
+    return;
+  }
+  lastSentMyPos = { lat: pos.lat, lon: pos.lon };
+  fetch('/api/my_location', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(pos)
+  }).catch(() => {});
+}
+
+function requestMyLocation(panToMe) {
+  if (!navigator.geolocation || !window.isSecureContext) {
+    const synced = getEffectiveMyPos();
+    if (synced) {
+      setFollow(false);
+      centerLatLon = [synced.lat, synced.lon];
+      zoom = Math.max(zoom, 17.5);
+      return;
+    }
+    alert('Trình duyệt chỉ cho lấy vị trí trực tiếp trên Laptop (http://localhost:8787). Hãy bấm "Vị trí tôi" trên Laptop trước, vị trí sẽ tự đồng bộ sang Điện thoại!');
+    return;
+  }
+
+  let shouldPan = panToMe;
+  if (shouldPan && localMyPos) {
+    setFollow(false);
+    centerLatLon = [localMyPos.lat, localMyPos.lon];
+    zoom = Math.max(zoom, 17.5);
+    shouldPan = false;
+  }
+
+  const onPos = pos => {
+    localMyPos = {
+      lat: pos.coords.latitude,
+      lon: pos.coords.longitude,
+      accM: pos.coords.accuracy
+    };
+    $('myLocBtn').classList.add('active');
+    applyState(appState);
+    syncMyLocationToServer(localMyPos);
+    if (shouldPan) {
+      setFollow(false);
+      centerLatLon = [localMyPos.lat, localMyPos.lon];
+      zoom = Math.max(zoom, 17.5);
+      shouldPan = false;
+    }
+  };
+
+  const onErr = err => {
+    if (!panToMe) return;
+    if (err.code === 1) {
+      alert('Trình duyệt đang chặn quyền Vị trí. Hãy bấm biểu tượng bên trái thanh địa chỉ localhost:8787 -> Cho phép Location (Vị trí).');
+    } else {
+      alert('Không lấy được vị trí máy tính. Hãy kiểm tra Windows Settings -> Privacy & security -> Location đã BẬT và máy đang bật Wi-Fi.');
+    }
+  };
+
+  navigator.geolocation.getCurrentPosition(onPos, onErr, {
+    enableHighAccuracy: true,
+    timeout: 10000,
+    maximumAge: 15000
+  });
+
+  if (geoWatchId === null) {
+    geoWatchId = navigator.geolocation.watchPosition(onPos, () => {}, {
+      enableHighAccuracy: true,
+      maximumAge: 10000,
+      timeout: 20000
+    });
+  }
+}
+
+$('myLocBtn').onclick = () => requestMyLocation(true);
+
 $('fitBtn').onclick = () => {
   const pts = [];
   if (appState.home) pts.push(appState.home);
   if (smoothDrone.lat !== null) pts.push([smoothDrone.lat, smoothDrone.lon]);
+  const myPos = getEffectiveMyPos();
+  if (myPos) pts.push([myPos.lat, myPos.lon]);
   if (!pts.length) return;
   if (pts.length === 1) {
+    setFollow(false);
     centerLatLon = [...pts[0]];
     zoom = Math.max(zoom, 18.5);
     return;
   }
   setFollow(false);
-  const minLat = Math.min(pts[0][0], pts[1][0]);
-  const maxLat = Math.max(pts[0][0], pts[1][0]);
-  const minLon = Math.min(pts[0][1], pts[1][1]);
-  const maxLon = Math.max(pts[0][1], pts[1][1]);
+  const lats = pts.map(p => p[0]);
+  const lons = pts.map(p => p[1]);
+  const minLat = Math.min(...lats);
+  const maxLat = Math.max(...lats);
+  const minLon = Math.min(...lons);
+  const maxLon = Math.max(...lons);
   centerLatLon = [(minLat + maxLat) / 2, (minLon + maxLon) / 2];
 
   const padW = Math.max(160, canvas.clientWidth - 140);
