@@ -34,39 +34,39 @@ struct ControlCommand
 // Nút Save trên web ghi các giá trị này vào flash ESP32-S3 bằng Preferences.
 struct ImuTuningState
 {
-    float rollMountOffsetDeg = 0.0f;
-    float pitchMountOffsetDeg = 0.0f;
+    float rollMountOffsetDeg = -1.0f;
+    float pitchMountOffsetDeg = 0.3f;
     uint32_t revision = 0;
 
     // PID mặc định đang dùng trong FlightController STM32.
     float rollRateKp = 1.6f;
     float rollRateKi = 20.0f;
-    float rollRateKd = 0.039f;
-    float rollAngleKp = 4.0f;
+    float rollRateKd = 0.025f;
+    float rollAngleKp = 5.0f;
 
-    float pitchRateKp = 1.6f;
+    float pitchRateKp = 1.7f;
     float pitchRateKi = 20.0f;
-    float pitchRateKd = 0.039f;
-    float pitchAngleKp = 4.0f;
+    float pitchRateKd = 0.023f;
+    float pitchAngleKp = 5.0f;
 
-    float yawRateKp = 1.5f;
-    float yawRateKi = 7.0f;
+    float yawRateKp = 5.5f;
+    float yawRateKi = 10.0f;
 
     // Tăng mỗi lần Apply/Save/Default để RadioLink gửi lại cấu hình.
     uint32_t pidRevision = 1;
 };
 
 struct AltitudeTuningState {
-    float kpPos=4.5f,kpVel=3.5f,kiVel=7.0f,kdVel=.6f,piScale=.8f,dScale=2.0f;
+    float kpPos=0.3f,kpVel=3.0f,kiVel=5.0f,kdVel=.5f,piScale=1.0f,dScale=1.0f;
     uint32_t revision=1;
 };
 struct PositionTuningState
 {
-    float Kp_Pos_XY = 0.22f;
-    float Kp_Vel_XY = 0.20f;
-    float Kp_Pilot_Vel_XY = 0.30f;
-    float Ki_Vel_XY = 0.000f;
-    float Kd_Vel_XY = 0.000f;
+    float Kp_Pos_XY = 0.5f;
+    float Kp_Vel_XY = 0.35f;
+    float Kp_Pilot_Vel_XY = 0.35f;
+    float Ki_Vel_XY = 0.05f;
+    float Kd_Vel_XY = 0.0003f;
     float K_BRAKE_XY = 0.50f;
 
     uint32_t positionRevision = 1;
