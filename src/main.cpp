@@ -30,6 +30,7 @@ struct Settings {
     PositionTuningState position;
     AltitudeTuningState altitude;
     bool sdLogRequested;
+    bool rthRequested;
 };
 
 // Network and display share preferences, WiFi and UI state. Neither real-time
@@ -47,9 +48,17 @@ void IRAM_ATTR onTurnTimer()
     if (woken) portYIELD_FROM_ISR();
 }
 
+bool pilotMovedSticksForRthCancel(const ControlCommand& cmd)
+{
+    return abs(cmd.pitchAngleCd) > 100 ||
+           abs(cmd.rollAngleCd) > 100 ||
+           abs(cmd.yawRateDps10) > 80 ||
+           abs(cmd.throttleCommand) > 15;
+}
+
 void publishSettings()
 {
-    Settings s{ui.imuTuning, ui.positionTuning, ui.altitudeTuning,ui.sdLogRequested};
+    Settings s{ui.imuTuning, ui.positionTuning, ui.altitudeTuning, ui.sdLogRequested, ui.rthRequested};
     xQueueOverwrite(settingsBox, &s);
 }
 
@@ -126,6 +135,7 @@ void radioTask(void*)
             xQueuePeek(pilotBox,&p,0);
             xQueuePeek(settingsBox,&tuning,0);
             radio.sdLogRequested=tuning.sdLogRequested;
+            radio.rthRequested=tuning.rthRequested && p.inputs.armEnabled && !pilotMovedSticksForRthCancel(p.command);
             const uint32_t ms=millis();
             launch=p.samples && ms-p.sampleMs<40 && ms-p.switchMs<40;
             if (!launch) ++radio.staleInputSlots;
@@ -200,6 +210,10 @@ void serviceTask(void* arg)
             (ui.radio.sdFresh(millis()) && (ui.radio.sd.state==RcProtocol::SD_LOG_NO_CARD ||
                                            ui.radio.sd.state==RcProtocol::SD_LOG_ERROR)))
             ui.sdLogRequested=false;
+        if (!ui.inputs.armEnabled ||
+            (TelemetryStatus::imuFresh(ui.radio, millis()) && !ui.radio.droneArmed) ||
+            pilotMovedSticksForRthCancel(ui.command))
+            ui.rthRequested=false;
         if (network) {
             TelemetryUdp::update(DisplayUI::wifiScreen() && TelemetryStatus::groundConfirmed(ui,millis()));
             WebTuning::update();

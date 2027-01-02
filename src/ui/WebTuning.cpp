@@ -189,6 +189,7 @@ namespace
 
         preferences.putFloat("roll", t.rollMountOffsetDeg);
         preferences.putFloat("pitch", t.pitchMountOffsetDeg);
+        preferences.putUShort("rthm", constrain(t.rthAltitudeM, static_cast<uint16_t>(3), static_cast<uint16_t>(50)));
 
         preferences.putFloat("rrkp", t.rollRateKp);
         preferences.putFloat("rrki", t.rollRateKi);
@@ -258,6 +259,7 @@ namespace
 
             t.rollMountOffsetDeg = constrain(preferences.getFloat("roll", 0.0f), MIN_OFFSET_DEG, MAX_OFFSET_DEG);
             t.pitchMountOffsetDeg = constrain(preferences.getFloat("pitch", 0.0f), MIN_OFFSET_DEG, MAX_OFFSET_DEG);
+            t.rthAltitudeM = constrain(preferences.getUShort("rthm", 15), static_cast<uint16_t>(3), static_cast<uint16_t>(50));
 
             t.rollRateKp = constrain(preferences.getFloat("rrkp", DEF_ROLL_RATE_KP), MIN_RATE_KP, MAX_RATE_KP);
             t.rollRateKi = constrain(preferences.getFloat("rrki", DEF_ROLL_RATE_KI), MIN_RATE_KI, MAX_RATE_KI);

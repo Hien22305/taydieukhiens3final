@@ -69,6 +69,7 @@ namespace
     bool forceRedrawMain = true; 
     float originalRollOffset = 0.0f;
     float originalPitchOffset = 0.0f;
+    uint16_t originalRthAltitudeM = 15;
 
     struct ButtonRect {
         int16_t x, y, w, h;
@@ -77,20 +78,24 @@ namespace
         }
     };
 
-    // Vùng chạm nút [ TRIM ] ở màn hình chính
+    // Vùng chạm nút ở màn hình chính
     ButtonRect btnTrimMain = {286, 2, 32, 30};
     ButtonRect btnWifiMain = {252, 2, 32, 30};
     ButtonRect btnBackWifi  = {260, 2, 55, 30};
     ButtonRect btnRec = {210, 2, 40, 30};
+    ButtonRect btnRthMain = {110, 125, 98, 54};
 
-    // Các nút trên màn hình TRIM
-    ButtonRect btnRollMinus  = {20,  60, 60, 40};
-    ButtonRect btnRollPlus   = {240, 60, 60, 40};
-    ButtonRect btnPitchMinus = {20, 120, 60, 40};
-    ButtonRect btnPitchPlus  = {240,120, 60, 40};
-    ButtonRect btnReset      = {120, 90, 80, 40};
-    ButtonRect btnCancel     = {20, 190, 130, 40};
-    ButtonRect btnSave       = {170,190, 130, 40};
+    // Các nút trên màn hình MENU (OFFSET & RTH)
+    ButtonRect btnRollMinus  = {16,  42, 52, 38};
+    ButtonRect btnRollPlus   = {204, 42, 52, 38};
+    ButtonRect btnReset      = {262, 42, 44, 38};
+    ButtonRect btnPitchMinus = {16,  88, 52, 38};
+    ButtonRect btnPitchPlus  = {204, 88, 52, 38};
+    ButtonRect btnRthMinus   = {16, 134, 52, 38};
+    ButtonRect btnRthPlus    = {204,134, 52, 38};
+    ButtonRect btnRthReset   = {262,134, 44, 38};
+    ButtonRect btnCancel     = {20, 192, 130, 40};
+    ButtonRect btnSave       = {170,192, 130, 40};
 
     // ========================================================
     // 🔥 THUẬT TOÁN ĐỌC CẢM ỨNG (Tránh lỗi scale và xoay 90 độ)
@@ -144,35 +149,44 @@ namespace
     }
 
     // ========================================================
-    // GIAO DIỆN TRIM MENU
+    // GIAO DIỆN MENU (OFFSET & RTH ALTITUDE)
     // ========================================================
     void drawTrimValues(const ControllerState& state)
     {
         char buf[32];
-        tft.fillRect(90, 60, 140, 40, ST77XX_BLACK);
-        snprintf(buf, sizeof(buf), "R: %+.2f", state.imuTuning.rollMountOffsetDeg);
         tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-        drawCenteredText(buf, 90, 72, 140, 2);
 
-        tft.fillRect(90, 120, 140, 40, ST77XX_BLACK);
-        snprintf(buf, sizeof(buf), "P: %+.2f", state.imuTuning.pitchMountOffsetDeg);
-        drawCenteredText(buf, 90, 132, 140, 2);
+        tft.fillRect(72, 42, 128, 38, ST77XX_BLACK);
+        snprintf(buf, sizeof(buf), "R:%+.2f", state.imuTuning.rollMountOffsetDeg);
+        drawCenteredText(buf, 72, 54, 128, 2);
+
+        tft.fillRect(72, 88, 128, 38, ST77XX_BLACK);
+        snprintf(buf, sizeof(buf), "P:%+.2f", state.imuTuning.pitchMountOffsetDeg);
+        drawCenteredText(buf, 72, 100, 128, 2);
+
+        tft.fillRect(72, 134, 128, 38, ST77XX_BLACK);
+        snprintf(buf, sizeof(buf), "RTH:%um", unsigned(state.imuTuning.rthAltitudeM));
+        tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
+        drawCenteredText(buf, 72, 146, 128, 2);
     }
 
     void drawTrimMenu(const ControllerState& state)
     {
         tft.fillScreen(ST77XX_BLACK);
         tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
-        drawCenteredText("IMU OFFSET TRIM", 0, 12, SCREEN_W, 2);
-        tft.drawFastHLine(0, 40, SCREEN_W, ST77XX_WHITE);
+        drawCenteredText("OFFSET & RTH MENU", 0, 10, SCREEN_W, 2);
+        tft.drawFastHLine(0, 34, SCREEN_W, ST77XX_WHITE);
 
-        drawButton(btnRollMinus, "-", 0x4208, ST77XX_WHITE);  // 0x4208 là màu Dark Grey
+        drawButton(btnRollMinus, "-", 0x4208, ST77XX_WHITE);
         drawButton(btnRollPlus, "+", 0x4208, ST77XX_WHITE);
-        
+        drawButton(btnReset, "0.0", ST77XX_BLUE, ST77XX_WHITE, 1);
+
         drawButton(btnPitchMinus, "-", 0x4208, ST77XX_WHITE);
         drawButton(btnPitchPlus, "+", 0x4208, ST77XX_WHITE);
 
-        drawButton(btnReset, "0.00", ST77XX_BLUE, ST77XX_WHITE);
+        drawButton(btnRthMinus, "-", 0x4208, ST77XX_WHITE);
+        drawButton(btnRthPlus, "+", 0x4208, ST77XX_WHITE);
+        drawButton(btnRthReset, "15m", ST77XX_BLUE, ST77XX_WHITE, 1);
 
         drawButton(btnCancel, "HUY", ST77XX_RED, ST77XX_WHITE);
         drawButton(btnSave, "LUU", ST77XX_GREEN, ST77XX_BLACK);
@@ -188,43 +202,51 @@ namespace
         // ========================================================
         if (state.inputs.armEnabled || state.radio.droneArmed) 
         {
-            // Báo màu đỏ chót lên màn hình để phi công biết
             tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
-            drawCenteredText("DISARM TO TRIM!", 0, 170, SCREEN_W, 2);
+            drawCenteredText("DISARM TO EDIT!", 0, 175, SCREEN_W, 2);
 
-            // CHỈ cho phép bấm nút HUY để thoát, liệt toàn bộ các nút khác
             if (btnCancel.contains(tx, ty)) 
             {
                 currentUiState = UiState::MAIN_SCREEN;
                 forceRedrawMain = true;
             }
-            return; // Thoát hàm lập tức, đéo cho chạy xuống đoạn cộng/trừ/lưu bên dưới!
+            return;
         }
 
-        bool changed = false;
+        bool imuChanged = false;
+        bool rthChanged = false;
 
         if (btnRollMinus.contains(tx, ty)) {
             state.imuTuning.rollMountOffsetDeg -= 0.01f; 
-            changed = true;
+            imuChanged = true;
         } else if (btnRollPlus.contains(tx, ty)) {
             state.imuTuning.rollMountOffsetDeg += 0.01f; 
-            changed = true;
+            imuChanged = true;
         } else if (btnPitchMinus.contains(tx, ty)) {
             state.imuTuning.pitchMountOffsetDeg -= 0.01f; 
-            changed = true;
+            imuChanged = true;
         } else if (btnPitchPlus.contains(tx, ty)) {
             state.imuTuning.pitchMountOffsetDeg += 0.01f; 
-            changed = true;
+            imuChanged = true;
         } else if (btnReset.contains(tx, ty)) {
             state.imuTuning.rollMountOffsetDeg = 0.0f;
             state.imuTuning.pitchMountOffsetDeg = 0.0f;
-            changed = true;
+            imuChanged = true;
+        } else if (btnRthMinus.contains(tx, ty)) {
+            if (state.imuTuning.rthAltitudeM > 3) state.imuTuning.rthAltitudeM--;
+            rthChanged = true;
+        } else if (btnRthPlus.contains(tx, ty)) {
+            if (state.imuTuning.rthAltitudeM < 50) state.imuTuning.rthAltitudeM++;
+            rthChanged = true;
+        } else if (btnRthReset.contains(tx, ty)) {
+            state.imuTuning.rthAltitudeM = 15;
+            rthChanged = true;
         } 
         else if (btnCancel.contains(tx, ty)) 
         {
-            // Trả lại RAM trị số cũ, cút về màn hình chính, không lưu Flash
             state.imuTuning.rollMountOffsetDeg = originalRollOffset;
             state.imuTuning.pitchMountOffsetDeg = originalPitchOffset;
+            state.imuTuning.rthAltitudeM = originalRthAltitudeM;
             state.imuTuning.revision++;
             currentUiState = UiState::MAIN_SCREEN;
             forceRedrawMain = true;
@@ -232,23 +254,20 @@ namespace
         } 
         else if (btnSave.contains(tx, ty)) 
         {
-            // Gọi lệnh lưu Flash, cút về màn hình chính
             WebTuning::save();
             currentUiState = UiState::MAIN_SCREEN;
             forceRedrawMain = true;
             return;
         }
 
-        if (changed) {
-            // Giới hạn max/min
+        if (imuChanged || rthChanged) {
             state.imuTuning.rollMountOffsetDeg = constrain(state.imuTuning.rollMountOffsetDeg, -15.0f, 15.0f);
             state.imuTuning.pitchMountOffsetDeg = constrain(state.imuTuning.pitchMountOffsetDeg, -15.0f, 15.0f);
-            
-            // Kích hoạt chuông báo cho RadioLink bắn NRF sang Drone!
-            state.imuTuning.revision++;
-            state.imuTuning.pidRevision++;
-            
-            // Vẽ lại số mới lên màn hình Trim
+            state.imuTuning.rthAltitudeM = constrain(state.imuTuning.rthAltitudeM, static_cast<uint16_t>(3), static_cast<uint16_t>(50));
+            if (imuChanged) {
+                state.imuTuning.revision++;
+                state.imuTuning.pidRevision++;
+            }
             drawTrimValues(state);
         }
     }
@@ -335,11 +354,17 @@ namespace
         drawCenteredText(!seen ? "FC --" : armed ? "FC ARM" : "DISARM", ARM_X, STATUS_Y + 13, ARM_W, 2);
     }
 
-    void drawModeStatus(FlightMode mode,bool active=true)
+    void drawModeStatus(FlightMode mode, bool active = true, bool rthActive = false)
     {
         constexpr int16_t MODE_X = 199;
         constexpr int16_t MODE_W = 121;
         tft.fillRect(MODE_X, STATUS_Y + 1, MODE_W, STATUS_H - 2, ST77XX_BLACK);
+        if (rthActive)
+        {
+            tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
+            drawCenteredText("RTH HOME", MODE_X, STATUS_Y + 7, MODE_W, 2);
+            return;
+        }
         const bool positionHold = mode == FlightMode::PositionHold;
         tft.setTextColor(positionHold ? ST77XX_MAGENTA : ST77XX_CYAN, ST77XX_BLACK);
         drawCenteredText(positionHold ? (active?"POS HOLD":"POS WAIT") : "ALT HOLD", MODE_X, STATUS_Y + 7, MODE_W, 2);
@@ -437,7 +462,7 @@ namespace
     struct FlightCard { int16_t x, y, w; const char* label; const char* unit; uint16_t color; };
     const FlightCard flightCards[] = {
         {6, 68, 98, "ALTITUDE", "cm", ST77XX_WHITE},
-        {6, 125, 202, "VZ - LEN / XUONG", "cm/s", ST77XX_CYAN},
+        {6, 125, 98, "VZ LEN/XUONG", "cm/s", ST77XX_CYAN},
         {6, 182, 202, "VXY - BAY NGANG", "cm/s", ST77XX_GREEN},
         {214, 68, 100, "YAW RATE", "deg/s", ST77XX_WHITE},
         {214, 125, 100, "PITCH", "deg", ST77XX_WHITE},
@@ -446,6 +471,44 @@ namespace
     };
     char lastCardText[7][24] = {};
     uint16_t lastCardColor[7] = {};
+
+    void drawRthButton(const ControllerState& state, bool homeReady, bool droneRthActive, bool force)
+    {
+        const bool active = droneRthActive || state.rthRequested;
+        const bool canEngage = state.inputs.armEnabled && state.radio.droneArmed && homeReady;
+        const uint16_t bgColor = active ? 0xFD20 : (canEngage ? 0x0320 : 0x4208);
+        const uint16_t fgColor = active ? ST77XX_BLACK : ST77XX_WHITE;
+        char sub[16];
+        if (active)
+        {
+            snprintf(sub, sizeof(sub), "GAT CAN=HUY");
+        }
+        else if (homeReady)
+        {
+            snprintf(sub, sizeof(sub), "%um READY", unsigned(state.imuTuning.rthAltitudeM));
+        }
+        else
+        {
+            snprintf(sub, sizeof(sub), "%um WAIT", unsigned(state.imuTuning.rthAltitudeM));
+        }
+
+        static uint16_t prevBg = 0xFFFFU;
+        static bool prevActive = false;
+        static char prevSub[16] = {};
+        if (!force && prevBg == bgColor && prevActive == active && strcmp(prevSub, sub) == 0)
+        {
+            return;
+        }
+        prevBg = bgColor;
+        prevActive = active;
+        snprintf(prevSub, sizeof(prevSub), "%s", sub);
+
+        tft.fillRoundRect(btnRthMain.x, btnRthMain.y, btnRthMain.w, btnRthMain.h, 6, bgColor);
+        tft.drawRoundRect(btnRthMain.x, btnRthMain.y, btnRthMain.w, btnRthMain.h, 6, ST77XX_WHITE);
+        tft.setTextColor(fgColor, bgColor);
+        drawCenteredText(active ? "RTH ON" : "RTH", btnRthMain.x, btnRthMain.y + 10, btnRthMain.w, 2);
+        drawCenteredText(sub, btnRthMain.x, btnRthMain.y + 36, btnRthMain.w, 1);
+    }
 
     void drawFlightValue(uint8_t index, const char* value, uint16_t color=0)
     {
@@ -617,9 +680,31 @@ void DisplayUI::update(ControllerState& state)
     {
         originalRollOffset = state.imuTuning.rollMountOffsetDeg;
         originalPitchOffset = state.imuTuning.pitchMountOffsetDeg;
+        originalRthAltitudeM = state.imuTuning.rthAltitudeM;
         currentUiState = UiState::TRIM_SCREEN;
         drawTrimMenu(state);
         return;
+    }
+    if (pressed && btnRthMain.contains(tx, ty))
+    {
+        if (state.rthRequested)
+        {
+            state.rthRequested = false;
+        }
+        else
+        {
+            const auto& r = state.radio;
+            const bool recentUi = r.uiReceived && uint32_t(now - r.lastTelemetryTimeMs) < DISPLAY_HOLD_MS;
+            const uint8_t originState = uint8_t((r.uiSensorFlags & RcProtocol::UI_ORIGIN_STATE_MASK) >>
+                                                RcProtocol::UI_ORIGIN_STATE_SHIFT);
+            const bool originReady = recentUi &&
+                (r.uiSensorFlags & RcProtocol::UI_ORIGIN_PRESENT) &&
+                originState == RcProtocol::UI_ORIGIN_READY;
+            if (state.inputs.armEnabled && r.droneArmed && originReady)
+            {
+                state.rthRequested = true;
+            }
+        }
     }
     if (pressed && btnRec.contains(tx, ty) && !state.inputs.armEnabled && !state.radio.droneArmed)
     {
@@ -752,10 +837,14 @@ void DisplayUI::update(ControllerState& state)
         drawArmStatus(state.inputs.armEnabled,fcSeen,fcFresh,r.droneArmed,imuValid);
     previousFc=fc;
     const bool posActive=TelemetryStatus::imuFresh(r,now)&&(r.imuTelemetry.statusFlags&RcProtocol::STATE_POS_HOLD);
+    const bool droneRthActive = recentUi && (r.uiSensorFlags & RcProtocol::UI_RTH_ACTIVE) != 0;
+    drawRthButton(state, displayOriginValid && displayOriginState == RcProtocol::UI_ORIGIN_READY, droneRthActive, redraw);
     static bool lastPosActive=false;
-    if (redraw || state.inputs.flightMode != lastInputs.flightMode || posActive!=lastPosActive)
-        drawModeStatus(state.inputs.flightMode,posActive);
+    static bool lastDroneRthActive=false;
+    if (redraw || state.inputs.flightMode != lastInputs.flightMode || posActive!=lastPosActive || droneRthActive!=lastDroneRthActive)
+        drawModeStatus(state.inputs.flightMode,posActive,droneRthActive);
     lastPosActive=posActive;
+    lastDroneRthActive=droneRthActive;
 
     char text[24];
     drawEstimate(0,r.uiReceived!=0,uiFresh,isfinite(r.droneAltitudeEstimateCm),

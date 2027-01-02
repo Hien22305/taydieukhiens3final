@@ -36,6 +36,7 @@ struct ImuTuningState
 {
     float rollMountOffsetDeg = -1.0f;
     float pitchMountOffsetDeg = 0.3f;
+    uint16_t rthAltitudeM = 15;
     uint32_t revision = 0;
 
     // PID mặc định đang dùng trong FlightController STM32.
@@ -74,6 +75,7 @@ struct PositionTuningState
 struct RadioState
 {
     bool sdLogRequested=false;
+    bool rthRequested=false;
     // Local diagnostics. None of these fields are part of the RF wire format.
     uint32_t txMaxGapUs=0, txMaxCompletionUs=0, missedSlots=0, lateSlots=0;
     uint32_t driverErrors=0, staleInputSlots=0, rcStarts=0, configStarts=0;
@@ -192,6 +194,7 @@ struct ControllerInputState
 struct ControllerState
 {
     bool sdLogRequested=false;
+    bool rthRequested=false;
     GimbalState gimbal;
     ControlCommand command;
     ImuTuningState imuTuning;

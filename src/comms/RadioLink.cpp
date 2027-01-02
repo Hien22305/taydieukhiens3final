@@ -378,8 +378,12 @@ namespace
         {
             txPacket.controlFlags |= RcProtocol::CONTROL_FLAG_POSITION_HOLD;
         }
+        if (state.rthRequested && inputs.armEnabled)
+        {
+            txPacket.controlFlags |= RcProtocol::CONTROL_FLAG_RTH;
+        }
 
-        txPacket.reserved=0;
+        txPacket.reserved = constrain(tuning.rthAltitudeM, static_cast<uint16_t>(3), static_cast<uint16_t>(50));
         if(tx.grant) txPacket.controlFlags|=RcProtocol::CONTROL_FLAG_REPLY_SLOT;
         txPacket.sequence = state.txSequence;
         if (!radio.startWrite(&txPacket, sizeof(txPacket),false)) return false;
